@@ -30,26 +30,35 @@ if os.path.exists(site_pkg) and site_pkg not in sys.path:
 
 import numpy as np
 
+from domain import (
+    HIDDEN_DIMS,
+    GAMMA,
+    TAU,
+    CHECKPOINT_DIR,
+    BEST_ACTOR_FILENAME,
+    BEST_CRITIC_FILENAME,
+    REPLAY_BUFFER_FILENAME,
+)
 from train_online.environment import DeliveryEnvironment
 from train_online.train_online_class import OnlineRLAgent
 
 # ==============================================================================
-# CONFIGURATION & HYPERPARAMETERS
+# CONFIGURATION & HYPERPARAMETERS (ONLINE PHASE 2)
 # ==============================================================================
-CHECKPOINT_DIR = "checkpoints"
+# Pretrained Offline Checkpoints (Single Source of Truth from domain.py)
+ACTOR_FILENAME = BEST_ACTOR_FILENAME
+CRITIC_FILENAME = BEST_CRITIC_FILENAME
+BUFFER_FILENAME = REPLAY_BUFFER_FILENAME
 
-# Pretrained Offline Checkpoints (from train_offline.py)
-ACTOR_FILENAME = "best_actor.pt"
-CRITIC_FILENAME = "best_critic.pt"
-BUFFER_FILENAME = "replay_buffer.pt"
-
-# Online Training Hyperparameters
-EPISODES = 5_000
+# Online Fine-Tuning & Exploration Hyperparameters
+EPISODES = 20_000
 BATCH_SIZE = 256
 TRAIN_STEPS_PER_STEP = 1
 LEARNING_RATE_ACTOR = 1e-4
 LEARNING_RATE_CRITIC = 2e-4
-CQL_ALPHA = 0.0
+LEARNING_RATE_ALPHA = 3e-4
+CQL_ALPHA = 0.0               # Relaxed for unconstrained online exploration
+TARGET_ENTROPY_RATIO = 0.8    # High exploration entropy
 
 # Checkpoint Export & Cadence
 ONLINE_PREFIX = "online_"
@@ -60,10 +69,12 @@ SEED = 42
 def train_online():
     print("=" * 75)
     print("   DISCRETE SAC + CQL DIGITAL TWIN ONLINE TRAINING (PHASE 2)")
+    print(f"   Architecture Dims:   {HIDDEN_DIMS}")
     print(f"   Offline Weights:     {ACTOR_FILENAME} & {CRITIC_FILENAME}")
     print(f"   Replay Buffer:       {BUFFER_FILENAME}")
     print(f"   Episodes:            {EPISODES}")
     print(f"   Batch Size:          {BATCH_SIZE}")
+    print(f"   CQL Alpha:           {CQL_ALPHA}")
     print("=" * 75)
 
     # 1. Instantiate Online Agent and Environment
@@ -72,9 +83,14 @@ def train_online():
         actor_filename=ACTOR_FILENAME,
         critic_filename=CRITIC_FILENAME,
         buffer_filename=BUFFER_FILENAME,
+        hidden_dims=HIDDEN_DIMS,
         cql_alpha=CQL_ALPHA,
         learning_rate_actor=LEARNING_RATE_ACTOR,
         learning_rate_critic=LEARNING_RATE_CRITIC,
+        learning_rate_alpha=LEARNING_RATE_ALPHA,
+        target_entropy_ratio=TARGET_ENTROPY_RATIO,
+        gamma=GAMMA,
+        tau=TAU,
     )
 
     env = DeliveryEnvironment(

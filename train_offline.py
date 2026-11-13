@@ -25,6 +25,13 @@ from torch.utils.data import DataLoader, TensorDataset
 from domain import (
     STATE_DIM,
     NUM_ACTIONS,
+    HIDDEN_DIMS,
+    GAMMA,
+    TAU,
+    CHECKPOINT_DIR,
+    BEST_ACTOR_FILENAME,
+    BEST_CRITIC_FILENAME,
+    REPLAY_BUFFER_FILENAME,
     REWARD_SCALE_DIVISOR,
     extract_state_vector,
 )
@@ -40,26 +47,24 @@ from sac_cql import (
 )
 
 # ==============================================================================
-# CONFIGURATION & HYPERPARAMETERS
+# CONFIGURATION & HYPERPARAMETERS (OFFLINE PHASE 1)
 # ==============================================================================
 DATASET_PATH = r"data/dataset_1500_deliveries_batch.csv"
-CHECKPOINT_DIR = "checkpoints"
-BEST_ACTOR_FILENAME = "best_actor.pt"
-BEST_CRITIC_FILENAME = "best_critic.pt"
-REPLAY_BUFFER_FILENAME = "replay_buffer.pt"
 
-HIDDEN_DIMS = [256, 256]
+# Training Epochs & Batching
 EPOCHS = 30
 BATCH_SIZE = 256
 LEARNING_RATE_ACTOR = 1e-4
 LEARNING_RATE_CRITIC = 2e-4
 LEARNING_RATE_ALPHA = 1e-4
+
+# Offline Conservative Policy Hyperparameters
 CQL_ALPHA = 1.0
 USE_LAGRANGE = False
 INITIAL_ALPHA = 0.05
 TARGET_ENTROPY_RATIO = 0.35
-GAMMA = 0.99
-TAU = 0.005
+
+# Validation & Execution
 VAL_SPLIT = 0.1
 EVAL_FREQ = 5
 SEED = 42

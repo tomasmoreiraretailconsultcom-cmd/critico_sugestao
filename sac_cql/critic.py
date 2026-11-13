@@ -7,6 +7,8 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from domain import HIDDEN_DIMS
+
 
 class DiscreteCritic(nn.Module):
     """Q-network outputting Q(s, a) for all discrete actions simultaneously."""
@@ -18,7 +20,7 @@ class DiscreteCritic(nn.Module):
         hidden_dims: Optional[List[int]] = None,
     ):
         super().__init__()
-        hidden_dims = hidden_dims or [256, 256]
+        hidden_dims = hidden_dims or HIDDEN_DIMS
 
         dims = [state_dim] + hidden_dims
         layers = []

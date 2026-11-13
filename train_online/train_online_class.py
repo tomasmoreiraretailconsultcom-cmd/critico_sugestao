@@ -51,6 +51,13 @@ import torch
 from domain import (
     STATE_DIM,
     NUM_ACTIONS,
+    HIDDEN_DIMS,
+    GAMMA,
+    TAU,
+    CHECKPOINT_DIR,
+    BEST_ACTOR_FILENAME,
+    BEST_CRITIC_FILENAME,
+    REPLAY_BUFFER_FILENAME,
     ACTION_NAMES,
     ACTION_LABELS_PT,
     ACTION_DESCRIPTIONS,
@@ -88,17 +95,17 @@ class OnlineRLAgent:
 
     def __init__(
         self,
-        checkpoint_dir: str = "checkpoints",
-        actor_filename: str = "best_actor.pt",
-        critic_filename: str = "best_critic.pt",
-        buffer_filename: str = "replay_buffer.pt",
-        hidden_dims: List[int] = [256, 256],
+        checkpoint_dir: str = CHECKPOINT_DIR,
+        actor_filename: str = BEST_ACTOR_FILENAME,
+        critic_filename: str = BEST_CRITIC_FILENAME,
+        buffer_filename: str = REPLAY_BUFFER_FILENAME,
+        hidden_dims: List[int] = HIDDEN_DIMS,
         learning_rate_actor: float = 1e-4,
         learning_rate_critic: float = 2e-4,
         learning_rate_alpha: float = 3e-4,
-        cql_alpha: float = 1.0,
-        gamma: float = 0.99,
-        tau: float = 0.005,
+        cql_alpha: float = 0.0,
+        gamma: float = GAMMA,
+        tau: float = TAU,
         target_entropy_ratio: float = 0.8,
         device: Optional[str] = None,
     ):
@@ -110,11 +117,11 @@ class OnlineRLAgent:
             actor_filename: Filename for the pretrained Actor weights.
             critic_filename: Filename for the pretrained Twin Critic weights.
             buffer_filename: Filename for the pre-populated Replay Buffer.
-            hidden_dims: MLP layer widths for Actor and Critic.
+            hidden_dims: MLP layer widths for Actor and Critic (defaults to domain.HIDDEN_DIMS).
             learning_rate_actor: Optimizer learning rate for Actor policy network.
             learning_rate_critic: Optimizer learning rate for Twin Critic networks.
             learning_rate_alpha: Optimizer learning rate for entropy temperature α.
-            cql_alpha: Conservative Q-Learning penalty weight (0.5 for balanced online updates).
+            cql_alpha: Conservative Q-Learning penalty weight (0.0 for pure online exploration).
             gamma: MDP discount factor for future returns.
             tau: Polyak soft-update rate for target networks.
             target_entropy_ratio: Desired policy entropy as a fraction of log(|A|).
@@ -122,18 +129,19 @@ class OnlineRLAgent:
         """
         self.checkpoint_dir = checkpoint_dir if os.path.isabs(checkpoint_dir) else os.path.join(ROOT_DIR, checkpoint_dir)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.hidden_dims = hidden_dims
 
         # 1. Core Neural Modules
         self.actor = DiscreteActor(
             state_dim=STATE_DIM,
             num_actions=NUM_ACTIONS,
-            hidden_dims=hidden_dims,
+            hidden_dims=self.hidden_dims,
         ).to(self.device)
 
         self.critic = TwinCritic(
             state_dim=STATE_DIM,
             num_actions=NUM_ACTIONS,
-            hidden_dims=hidden_dims,
+            hidden_dims=self.hidden_dims,
         ).to(self.device)
 
         self.target_critic = TargetNetwork(self.critic, tau=tau)

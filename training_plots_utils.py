@@ -7,7 +7,6 @@ episodic returns, fleet delivery success rates, and cargo preservation metrics.
 
 import json
 import os
-import shutil
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -30,26 +29,10 @@ PLOTS_DIR = os.path.join(ROOT_DIR, "plots")
 CHECKPOINTS_DIR = os.path.join(ROOT_DIR, "checkpoints")
 OFFLINE_HISTORY_FILE = os.path.join(CHECKPOINTS_DIR, "offline_history.json")
 ONLINE_HISTORY_FILE = os.path.join(CHECKPOINTS_DIR, "online_history.json")
-ARTIFACTS_DIR = os.path.join(
-    os.path.expanduser("~"),
-    ".gemini",
-    "antigravity",
-    "brain",
-    "36e21626-2789-4f12-8cac-a14fc52fc177",
-)
 
 # Ensure required directories exist
 os.makedirs(PLOTS_DIR, exist_ok=True)
 os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
-
-
-def _sync_to_artifacts(filepath: str):
-    """Optionally syncs generated plots to Antigravity brain artifact folder."""
-    if os.path.exists(ARTIFACTS_DIR) and os.path.exists(filepath):
-        try:
-            shutil.copy(filepath, os.path.join(ARTIFACTS_DIR, os.path.basename(filepath)))
-        except Exception:
-            pass
 
 
 # ==============================================================================
@@ -208,7 +191,6 @@ def plot_offline_metrics(
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=300)
     plt.close(fig)
-    _sync_to_artifacts(save_path)
     print(f"[PlotUtils] Offline training curves exported: {save_path}")
     return save_path
 
@@ -341,6 +323,5 @@ def plot_online_metrics(
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=300)
     plt.close(fig)
-    _sync_to_artifacts(save_path)
     print(f"[PlotUtils] Online training curves exported: {save_path}")
     return save_path

@@ -29,6 +29,9 @@ import streamlit as st
 from domain import (
     STATE_DIM,
     NUM_ACTIONS,
+    CHECKPOINT_DIR,
+    BEST_ACTOR_FILENAME,
+    BEST_CRITIC_FILENAME,
     ACTION_NAMES,
     ACTION_DESCRIPTIONS,
     ACTION_TO_IDX,
@@ -215,8 +218,10 @@ button[kind="primary"]:hover {
 # ==============================================================================
 @st.cache_resource(show_spinner="Loading Critical Agent SAC+CQL Engine...")
 def load_agent() -> OnlineRLAgent:
-    actor_file = "online_best_actor.pt" if os.path.exists(os.path.join("checkpoints", "online_best_actor.pt")) else "best_actor.pt"
-    critic_file = "online_best_critic.pt" if os.path.exists(os.path.join("checkpoints", "online_best_critic.pt")) else "best_critic.pt"
+    online_actor = f"online_{BEST_ACTOR_FILENAME}"
+    online_critic = f"online_{BEST_CRITIC_FILENAME}"
+    actor_file = online_actor if os.path.exists(os.path.join(CHECKPOINT_DIR, online_actor)) else BEST_ACTOR_FILENAME
+    critic_file = online_critic if os.path.exists(os.path.join(CHECKPOINT_DIR, online_critic)) else BEST_CRITIC_FILENAME
     return OnlineRLAgent(actor_filename=actor_file, critic_filename=critic_file)
 
 agent = load_agent()

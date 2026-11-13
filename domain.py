@@ -9,9 +9,20 @@ from typing import Any, Dict, Tuple, Union
 import numpy as np
 import pandas as pd
 
-# Network & Action Dimensions
+# Network & Action Dimensions (Shared Single Source of Truth)
 STATE_DIM = 15
 NUM_ACTIONS = 3
+HIDDEN_DIMS = [256, 256, 256, 256, 256, 256]
+
+# Core MDP Hyperparameters
+GAMMA = 0.99
+TAU = 0.005
+
+# Checkpoint Defaults & Paths
+CHECKPOINT_DIR = "checkpoints"
+BEST_ACTOR_FILENAME = "best_actor.pt"
+BEST_CRITIC_FILENAME = "best_critic.pt"
+REPLAY_BUFFER_FILENAME = "replay_buffer.pt"
 
 # Normalization Constants (15-D Canonical English)
 NORM_MONTH = 12.0

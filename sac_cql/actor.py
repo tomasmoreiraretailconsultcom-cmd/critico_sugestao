@@ -9,6 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
+from domain import HIDDEN_DIMS
+
 
 class ActorOutput(NamedTuple):
     distribution: Categorical
@@ -32,7 +34,7 @@ class DiscreteActor(nn.Module):
         min_log_prob: float = -20.0,
     ):
         super().__init__()
-        hidden_dims = hidden_dims or [256, 256]
+        hidden_dims = hidden_dims or HIDDEN_DIMS
         self.num_actions = num_actions
         self.min_log_prob = min_log_prob
 
