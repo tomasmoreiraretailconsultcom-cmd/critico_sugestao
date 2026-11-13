@@ -1,31 +1,37 @@
 """
-Modular Experience Replay Buffer for Discrete & Continuous SAC + CQL.
-
-Pure, domain-agnostic reinforcement learning replay buffer:
-  - Manages circular buffer storage for (s, a, r, s', d).
-  - Dynamically accommodates any state dimension and any action size.
-  - Native PyTorch device sampling returning sac_cql.Batch tensors.
-  - Checkpoint persistence (save/load) with metadata support.
+Modular Experience Replay Buffer and Batch container for SAC + CQL.
 """
 
+from dataclasses import dataclass
 import os
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
 
-from .losses import Batch
+
+@dataclass
+class Batch:
+    states: torch.Tensor       # (B, state_dim)
+    actions: torch.Tensor      # (B,)
+    rewards: torch.Tensor      # (B,)
+    next_states: torch.Tensor  # (B, state_dim)
+    dones: torch.Tensor        # (B,)
+
+
+def _to_numpy(value: Any, dtype: Optional[np.dtype] = None) -> np.ndarray:
+    """Converts a tensor or array-like object to a NumPy array."""
+    arr = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
+    return arr.astype(dtype) if dtype is not None else arr
 
 
 class ReplayBuffer:
-    """
-    Domain-agnostic circular experience replay buffer for Reinforcement Learning.
-    """
+    """Domain-agnostic circular experience replay buffer for Reinforcement Learning."""
 
     def __init__(
         self,
         state_dim: Optional[int] = None,
-        action_dim: Optional[int] = None,  # None for discrete scalar actions (int64)
+        action_dim: Optional[int] = None,
         capacity: int = 200_000,
         device: Union[torch.device, str] = "cpu",
         metadata: Optional[Dict[str, Any]] = None,
@@ -36,14 +42,12 @@ class ReplayBuffer:
         self.device = torch.device(device)
         self.metadata = metadata or {}
 
-        # Tracking pointers
         self.ptr = 0
         self.size = 0
         self.offline_size = 0
         self.online_size = 0
         self.num_actions_observed = 0
 
-        # Storage arrays (initialized immediately if state_dim known, else lazily)
         self.states: Optional[np.ndarray] = None
         self.actions: Optional[np.ndarray] = None
         self.rewards: Optional[np.ndarray] = None
@@ -54,7 +58,7 @@ class ReplayBuffer:
             self._allocate(self.state_dim, self.action_dim)
 
     def _allocate(self, state_dim: int, action_dim: Optional[int] = None) -> None:
-        """Allocates numpy memory for circular buffer storage."""
+        """Allocates NumPy storage arrays for circular buffer capacity."""
         self.state_dim = int(state_dim)
         self.action_dim = action_dim
 
@@ -64,10 +68,8 @@ class ReplayBuffer:
         self.dones = np.zeros((self.capacity,), dtype=np.float32)
 
         if self.action_dim is None:
-            # Discrete scalar action indices: 0, 1, ..., |A|-1
             self.actions = np.zeros((self.capacity,), dtype=np.int64)
         else:
-            # Vector / continuous actions
             self.actions = np.zeros((self.capacity, self.action_dim), dtype=np.float32)
 
     def add(
@@ -79,34 +81,19 @@ class ReplayBuffer:
         done: bool,
         is_online: bool = True,
     ) -> None:
-        """
-        Appends a single transition (s_t, a_t, r_t, s_{t+1}, d_t) into the buffer.
-        Dynamically infers state and action shapes if not pre-allocated.
-        """
-        if isinstance(state, torch.Tensor):
-            s_arr = state.detach().cpu().numpy().astype(np.float32).ravel()
-        else:
-            s_arr = np.asarray(state, dtype=np.float32).ravel()
+        """Appends a single transition (s, a, r, s', d) into the buffer."""
+        s_arr = _to_numpy(state, np.float32).ravel()
+        ns_arr = _to_numpy(next_state, np.float32).ravel()
 
-        if isinstance(next_state, torch.Tensor):
-            ns_arr = next_state.detach().cpu().numpy().astype(np.float32).ravel()
-        else:
-            ns_arr = np.asarray(next_state, dtype=np.float32).ravel()
-
-        # Lazy allocation on first observation
         if self.states is None:
-            inferred_action_dim = None
-            if hasattr(action, "__len__") and not isinstance(action, (str, bytes)):
-                inferred_action_dim = len(action)
+            has_len = hasattr(action, "__len__") and not isinstance(action, (str, bytes))
+            inferred_action_dim = len(action) if has_len else None
             self._allocate(state_dim=len(s_arr), action_dim=inferred_action_dim)
 
         if len(s_arr) != self.state_dim:
-            raise ValueError(
-                f"State dimension mismatch: buffer expected {self.state_dim}, got {len(s_arr)}."
-            )
+            raise ValueError(f"State dimension mismatch: expected {self.state_dim}, got {len(s_arr)}.")
 
         idx = self.ptr
-
         self.states[idx] = s_arr
         self.next_states[idx] = ns_arr
         self.rewards[idx] = float(reward)
@@ -117,7 +104,7 @@ class ReplayBuffer:
             self.actions[idx] = act_idx
             self.num_actions_observed = max(self.num_actions_observed, act_idx + 1)
         else:
-            self.actions[idx] = np.asarray(action, dtype=np.float32).ravel()
+            self.actions[idx] = _to_numpy(action, np.float32).ravel()
 
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
@@ -136,51 +123,30 @@ class ReplayBuffer:
         dones: Union[np.ndarray, torch.Tensor],
         is_online: bool = False,
     ) -> int:
-        """
-        Appends a batch of transitions (states, actions, rewards, next_states, dones) into the buffer.
-        """
-        if isinstance(states, torch.Tensor):
-            states = states.detach().cpu().numpy().astype(np.float32)
-        if isinstance(actions, torch.Tensor):
-            actions = actions.detach().cpu().numpy()
-        if isinstance(rewards, torch.Tensor):
-            rewards = rewards.detach().cpu().numpy().astype(np.float32).ravel()
-        if isinstance(next_states, torch.Tensor):
-            next_states = next_states.detach().cpu().numpy().astype(np.float32)
-        if isinstance(dones, torch.Tensor):
-            dones = dones.detach().cpu().numpy().astype(np.float32).ravel()
+        """Appends a batch of transitions into the buffer."""
+        s_arr = _to_numpy(states, np.float32)
+        a_arr = _to_numpy(actions)
+        r_arr = _to_numpy(rewards, np.float32).ravel()
+        ns_arr = _to_numpy(next_states, np.float32)
+        d_arr = _to_numpy(dones, np.float32).ravel()
 
-        n = len(states)
+        n = len(s_arr)
         for i in range(n):
-            self.add(
-                state=states[i],
-                action=actions[i],
-                reward=rewards[i],
-                next_state=next_states[i],
-                done=bool(dones[i]),
-                is_online=is_online,
-            )
+            self.add(s_arr[i], a_arr[i], r_arr[i], ns_arr[i], bool(d_arr[i]), is_online=is_online)
         return n
 
     def sample(self, batch_size: int) -> Batch:
-        """
-        Randomly samples a mini-batch of transitions formatted as sac_cql.Batch tensors on target device.
-        """
+        """Randomly samples a mini-batch as Batch tensors on target device."""
         if self.size == 0:
             raise ValueError("Cannot sample from an empty ReplayBuffer.")
 
         batch_size = min(batch_size, self.size)
         indices = np.random.randint(0, self.size, size=batch_size)
-
-        act_tensor = (
-            torch.tensor(self.actions[indices], dtype=torch.long, device=self.device)
-            if self.action_dim is None
-            else torch.tensor(self.actions[indices], dtype=torch.float32, device=self.device)
-        )
+        act_dtype = torch.long if self.action_dim is None else torch.float32
 
         return Batch(
             states=torch.tensor(self.states[indices], dtype=torch.float32, device=self.device),
-            actions=act_tensor,
+            actions=torch.tensor(self.actions[indices], dtype=act_dtype, device=self.device),
             rewards=torch.tensor(self.rewards[indices], dtype=torch.float32, device=self.device),
             next_states=torch.tensor(self.next_states[indices], dtype=torch.float32, device=self.device),
             dones=torch.tensor(self.dones[indices], dtype=torch.float32, device=self.device),
@@ -218,16 +184,10 @@ class ReplayBuffer:
         self.action_dim = data.get("action_dim", None)
         self.capacity = data["capacity"]
         self.metadata = data.get("metadata", {})
-
         self._allocate(self.state_dim, self.action_dim)
 
         loaded_size = int(data["size"])
         if loaded_size > 0:
-            def _to_numpy(val):
-                if isinstance(val, torch.Tensor):
-                    return val.cpu().numpy()
-                return np.asarray(val)
-
             self.states[:loaded_size] = _to_numpy(data["states"])
             self.actions[:loaded_size] = _to_numpy(data["actions"])
             self.rewards[:loaded_size] = _to_numpy(data["rewards"])
@@ -241,7 +201,7 @@ class ReplayBuffer:
         self.num_actions_observed = int(data.get("num_actions_observed", 0))
 
     def summary(self) -> Dict[str, Any]:
-        """Returns structured diagnostic dictionary about buffer state."""
+        """Returns diagnostic summary of buffer occupancy and dimensions."""
         return {
             "size": self.size,
             "capacity": self.capacity,
@@ -257,9 +217,9 @@ class ReplayBuffer:
         return self.size
 
     def __repr__(self) -> str:
-        s_dim_str = str(self.state_dim) if self.state_dim is not None else "Unset"
+        s_dim = str(self.state_dim) if self.state_dim is not None else "Unset"
         return (
             f"<ReplayBuffer size={self.size}/{self.capacity} "
-            f"state_dim={s_dim_str} actions_observed={self.num_actions_observed} "
+            f"state_dim={s_dim} actions_observed={self.num_actions_observed} "
             f"(offline={self.offline_size}, online={self.online_size})>"
         )

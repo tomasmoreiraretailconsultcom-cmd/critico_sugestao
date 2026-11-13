@@ -2,12 +2,10 @@
 Discrete Critic (Q-Network) modules for SAC.
 """
 
-from typing import List, Optional, Tuple
+from typing import List, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-
-from domain import HIDDEN_DIMS
 
 
 class DiscreteCritic(nn.Module):
@@ -17,21 +15,20 @@ class DiscreteCritic(nn.Module):
         self,
         state_dim: int,
         num_actions: int,
-        hidden_dims: Optional[List[int]] = None,
+        hidden_dims: Sequence[int] = (256, 256, 256, 256, 256, 256),
     ):
         super().__init__()
-        hidden_dims = hidden_dims or HIDDEN_DIMS
-
-        dims = [state_dim] + hidden_dims
-        layers = []
+        dims = [state_dim] + list(hidden_dims)
+        layers: List[nn.Module] = []
         for in_dim, out_dim in zip(dims[:-1], dims[1:]):
-            layers.extend([nn.Linear(in_dim, out_dim), nn.ReLU()])
+            layers.append(nn.Linear(in_dim, out_dim))
+            layers.append(nn.ReLU())
         layers.append(nn.Linear(dims[-1], num_actions))
 
         self.net = nn.Sequential(*layers)
 
     def forward(self, states: torch.Tensor) -> torch.Tensor:
-        """Returns Q(s, ·) for all actions, shape (B, num_actions)."""
+        """Returns Q(s, .) for all actions, shape (B, num_actions)."""
         return self.net(states)
 
     def q_value(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
@@ -40,15 +37,13 @@ class DiscreteCritic(nn.Module):
 
 
 class TwinCritic(nn.Module):
-    """
-    Twin critics (Q1, Q2) to mitigate overestimation bias via min(Q1, Q2).
-    """
+    """Twin critics (Q1, Q2) to mitigate overestimation bias via min(Q1, Q2)."""
 
     def __init__(
         self,
         state_dim: int,
         num_actions: int,
-        hidden_dims: Optional[List[int]] = None,
+        hidden_dims: Sequence[int] = (256, 256, 256, 256, 256, 256),
     ):
         super().__init__()
         self.q1 = DiscreteCritic(state_dim, num_actions, hidden_dims)
@@ -58,7 +53,7 @@ class TwinCritic(nn.Module):
         return self.q1(states), self.q2(states)
 
     def min_q(self, states: torch.Tensor) -> torch.Tensor:
-        """Clipped double-Q: min(Q1(s, ·), Q2(s, ·))."""
+        """Clipped double-Q: min(Q1(s, .), Q2(s, .))."""
         q1, q2 = self.forward(states)
         return torch.min(q1, q2)
 

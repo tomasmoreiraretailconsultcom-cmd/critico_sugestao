@@ -2,14 +2,12 @@
 Discrete Actor (Policy) network for SAC: pi_theta(a | s).
 """
 
-from typing import List, NamedTuple, Optional, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
-
-from domain import HIDDEN_DIMS
 
 
 class ActorOutput(NamedTuple):
@@ -20,28 +18,24 @@ class ActorOutput(NamedTuple):
 
 
 class DiscreteActor(nn.Module):
-    """
-    Policy network outputting categorical distribution over discrete actions:
-      pi(a | s) = softmax(logits)
-      H(pi) = - sum_a pi(a|s) * log pi(a|s)
-    """
+    """Policy network outputting a categorical distribution over discrete actions."""
 
     def __init__(
         self,
         state_dim: int,
         num_actions: int,
-        hidden_dims: Optional[List[int]] = None,
+        hidden_dims: Sequence[int] = (256, 256, 256, 256, 256, 256),
         min_log_prob: float = -20.0,
     ):
         super().__init__()
-        hidden_dims = hidden_dims or HIDDEN_DIMS
         self.num_actions = num_actions
         self.min_log_prob = min_log_prob
 
-        dims = [state_dim] + hidden_dims
-        layers = []
+        dims = [state_dim] + list(hidden_dims)
+        layers: List[nn.Module] = []
         for in_dim, out_dim in zip(dims[:-1], dims[1:]):
-            layers.extend([nn.Linear(in_dim, out_dim), nn.ReLU()])
+            layers.append(nn.Linear(in_dim, out_dim))
+            layers.append(nn.ReLU())
         layers.append(nn.Linear(dims[-1], num_actions))
 
         self.net = nn.Sequential(*layers)
@@ -49,8 +43,6 @@ class DiscreteActor(nn.Module):
     def forward(self, states: torch.Tensor) -> ActorOutput:
         logits = self.net(states)
         probs = F.softmax(logits, dim=-1)
-
-        # Clamped log probabilities for numerical stability
         log_probs = torch.log(probs.clamp(min=1e-8)).clamp(min=self.min_log_prob)
         dist = Categorical(probs=probs)
 
@@ -67,12 +59,14 @@ class DiscreteActor(nn.Module):
         state: torch.Tensor,
         deterministic: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Inference helper: returns (action, log_prob) as scalar tensors."""
+        """Returns (action, log_prob) for a single state or batch."""
         if state.dim() == 1:
             state = state.unsqueeze(0)
 
         output = self.forward(state)
-        action = output.probs.argmax(dim=-1) if deterministic else output.distribution.sample()
+        if deterministic:
+            action = output.probs.argmax(dim=-1)
+        else:
+            action = output.distribution.sample()
         log_prob = output.log_probs.gather(1, action.unsqueeze(-1)).squeeze(-1)
-
         return action.squeeze(0), log_prob.squeeze(0)
