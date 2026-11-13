@@ -88,17 +88,17 @@ Temperature and cargo quality follow coupled mechanical, thermal, and hygrometri
 #### 1. Temperature & Humidity Evolution ($T, H$):
 Subsystem C models real-world refrigerated container (*reefer*) thermodynamics with micro-controller setpoints, thermal inertia, and distinct operating modes:
 
-* **Mode 1: Controlled Nominal Cooling ($95.0\%$ daily probability)**:
-  * Reefer controller maintains cargo in optimal preservation range ($0.0^\circ\text{C} \text{ to } 3.5^\circ\text{C}$), converging toward setpoint with thermal mass inertia:
-    $$T_{t+1} = \text{clip}\left(0.7 \times T_t + 0.3 \times 1.8 + \epsilon_T,\; 0.0,\; 3.5\right)^\circ\text{C}, \quad \epsilon_T \sim \mathcal{N}(0, 0.25^2)$$
-    $$H_{t+1} = \text{clip}\left(0.7 \times H_t + 0.3 \times 88.5 + \epsilon_H,\; 85.0,\; 92.0\right)\%, \quad \epsilon_H \sim \mathcal{N}(0, 0.70^2)$$
+* **Mode 1: Controlled Nominal Cooling ($95.0\%$ daily probability when not in breakdown)**:
+  * Reefer controller maintains cargo in optimal preservation range ($0.0^\circ\text{C} \text{ to } 3.5^\circ\text{C}$) if already nominal, or cools down via thermal inertia without instantaneous clipping to $3.5^\circ\text{C}$:
+    $$T_{t+1} = 0.7 \times T_t + 0.3 \times 1.8 + \epsilon_T, \quad \epsilon_T \sim \mathcal{N}(0, 0.25^2)$$
+    $$H_{t+1} = 0.7 \times H_t + 0.3 \times 88.5 + \epsilon_H, \quad \epsilon_H \sim \mathcal{N}(0, 0.70^2)$$
 * **Mode 2: Thermal Drift / Partial Efficiency Loss ($4.0\%$ daily stochastic risk)**:
   * Evaporator coil icing (*defrost failure*), dirty condenser filters, or compromised door seal under hot ambient weather:
     $$T_{t+1} \sim \text{Uniform}(3.6, 7.5)^\circ\text{C}$$
     $$H_{t+1} \sim \text{Choice}([\text{Uniform}(70.0, 84.0),\; \text{Uniform}(93.0, 98.0)])$$
-* **Mode 3: Catastrophic Reefer Breakdown ($1.0\%$ daily stochastic risk, $\approx 5.8\%$ per 6-day journey)**:
-  * Mechanical diesel generator failure or total refrigerant loss. Container drifts toward extreme exterior ambient conditions:
-    $$T_{t+1} \sim \text{Uniform}(22.0, 38.0)^\circ\text{C}$$
+* **Mode 3: Catastrophic Reefer Breakdown ($1.0\%$ daily onset risk; $85.0\%$ daily fault persistence when $T_t > 18.0^\circ\text{C}$)**:
+  * Mechanical diesel generator failure or total refrigerant loss. Once broken ($T_t > 18.0^\circ\text{C}$), the fault persists with $85\%$ daily probability ($15\%$ chance of roadside repair):
+    $$T_{t+1} \sim \text{Uniform}(22.0, 38.0)^\circ\text{C} \text{ (onset) or } \text{clip}(0.85 T_t + 0.15 \times 30.0 + \epsilon, 22.0, 40.0)^\circ\text{C} \text{ (persisting)}$$
     $$H_{t+1} \sim \text{Choice}([\text{Uniform}(20.0, 40.0),\; \text{Uniform}(93.0, 100.0)])$$
 
 #### 2. Cargo Biological Freshness (`actual_quality`):
@@ -120,7 +120,7 @@ $$\text{hygrometric\_penalty}(H) = \begin{cases}
 (H - 92.0) \times 0.25\% / \text{day}, & \text{if } H > 92.0\% \text{ (Condensation and mold bloom)} 
 \end{cases}$$
 
-$$\text{actual\_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_t - \text{decay\_rate}(T_{t+1}, H_{t+1})\right)$$
+$$\text{actual\_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_t - \text{decay\_rate}(T_t, H_t)\right)$$
 
 * If action is `DESTROY`: $\text{actual\_quality}_{t+1} = 0.0$ (cargo scrapped).
 
@@ -191,8 +191,7 @@ The reward function enforces the financial dynamics of a commercial cold-chain c
    * **Dock Rejection / Spoiled Cargo** ($\text{actual\_quality} < 25.0\%$ or horizon timeout):
      $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
    * **Emergency Scrapping (`DESTROY`)**:
-     * Ruined cargo ($\text{actual\_quality} < 25.0\%$): $\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$
-     * Viable cargo ($\text{actual\_quality} \ge 25.0\%$): $\text{settlement} = -(800.0 + 2.00 \times \text{qty\_boxes})$
+     * Static per-box disposal fee regardless of current cargo quality: $\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$
 
 ---
 
@@ -246,22 +245,10 @@ def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
     dist_left = max(0.0, s["distance_remaining_km"] - advance_km) if action_idx != 2 else float(s["distance_remaining_km"])
     days_in_transit = s["days_in_transit"] + 1
 
-    # 3. Realistic thermal and quality physics (3 Operational Modes with Inertia)
-    roll = float(self.rng.random())
-    if roll < self.reefer_breakdown_prob:
-        temp = float(self.rng.uniform(22.0, 38.0))
-        humidity = float(self.rng.choice([self.rng.uniform(20.0, 40.0), self.rng.uniform(93.0, 100.0)]))
-    elif roll < (self.reefer_breakdown_prob + self.thermal_drift_prob):
-        temp = float(self.rng.uniform(3.6, 7.5))
-        humidity = float(self.rng.choice([self.rng.uniform(70.0, 84.0), self.rng.uniform(93.0, 98.0)]))
-    else:
-        target_t = float(s["temperature"]) * 0.7 + NOMINAL_TEMP_SETPOINT * 0.3 + float(self.rng.normal(0.0, 0.25))
-        temp = float(np.clip(target_t, NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX))
-        target_h = float(s["humidity"]) * 0.7 + NOMINAL_HUMIDITY_SETPOINT * 0.3 + float(self.rng.normal(0.0, 0.7))
-        humidity = float(np.clip(target_h, NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX))
-
-    decay = compute_decay_rate(temp, humidity)
-    quality = max(0.0, s["actual_quality"] - decay) if action_idx != 2 else 0.0
+    # 3. Realistic thermal and quality physics (decay from current exposed T, H; persistent faults)
+    decay = compute_decay_rate(float(s["temperature"]), float(s["humidity"]))
+    quality = max(0.0, float(s["actual_quality"]) - decay) if action_idx != 2 else 0.0
+    temp, humidity = self._step_thermal_physics(float(s["temperature"]), float(s["humidity"]))
 
     # 4. Construct Next State
     next_s = dict(s)

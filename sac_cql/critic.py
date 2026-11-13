@@ -2,7 +2,7 @@
 Discrete Critic (Q-Network) modules for SAC.
 """
 
-from typing import List, Sequence, Tuple
+from typing import Tuple
 
 import torch
 import torch.nn as nn
@@ -11,21 +11,17 @@ import torch.nn as nn
 class DiscreteCritic(nn.Module):
     """Q-network outputting Q(s, a) for all discrete actions simultaneously."""
 
-    def __init__(
-        self,
-        state_dim: int,
-        num_actions: int,
-        hidden_dims: Sequence[int] = (256, 256, 256, 256, 256, 256),
-    ):
+    def __init__(self, state_dim: int = 15, num_actions: int = 3):
         super().__init__()
-        dims = [state_dim] + list(hidden_dims)
-        layers: List[nn.Module] = []
-        for in_dim, out_dim in zip(dims[:-1], dims[1:]):
-            layers.append(nn.Linear(in_dim, out_dim))
-            layers.append(nn.ReLU())
-        layers.append(nn.Linear(dims[-1], num_actions))
-
-        self.net = nn.Sequential(*layers)
+        self.net = nn.Sequential(
+            nn.Linear(state_dim, 256), nn.ReLU(),
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, 256), nn.ReLU(),
+            nn.Linear(256, num_actions),
+        )
 
     def forward(self, states: torch.Tensor) -> torch.Tensor:
         """Returns Q(s, .) for all actions, shape (B, num_actions)."""
@@ -39,15 +35,10 @@ class DiscreteCritic(nn.Module):
 class TwinCritic(nn.Module):
     """Twin critics (Q1, Q2) to mitigate overestimation bias via min(Q1, Q2)."""
 
-    def __init__(
-        self,
-        state_dim: int,
-        num_actions: int,
-        hidden_dims: Sequence[int] = (256, 256, 256, 256, 256, 256),
-    ):
+    def __init__(self, state_dim: int = 15, num_actions: int = 3):
         super().__init__()
-        self.q1 = DiscreteCritic(state_dim, num_actions, hidden_dims)
-        self.q2 = DiscreteCritic(state_dim, num_actions, hidden_dims)
+        self.q1 = DiscreteCritic(state_dim, num_actions)
+        self.q2 = DiscreteCritic(state_dim, num_actions)
 
     def forward(self, states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.q1(states), self.q2(states)
@@ -57,8 +48,6 @@ class TwinCritic(nn.Module):
         q1, q2 = self.forward(states)
         return torch.min(q1, q2)
 
-    def q_values(
-        self, states: torch.Tensor, actions: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    def q_values(self, states: torch.Tensor, actions: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Gathers (Q1(s, a), Q2(s, a)) for chosen actions."""
         return self.q1.q_value(states, actions), self.q2.q_value(states, actions)

@@ -15,19 +15,18 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 # Network & Action Dimensions (Shared Single Source of Truth)
 STATE_DIM = 15
 NUM_ACTIONS = 3
-HIDDEN_DIMS = [256, 256, 256, 256, 256, 256]
 
-# Core MDP Hyperparameters
+# Core MDP & Checkpoint Constants
 GAMMA = 0.99
 TAU = 0.005
+REWARD_SCALE_DIVISOR = 500.0
 
-# Checkpoint Defaults & Paths
 CHECKPOINT_DIR = "checkpoints"
 BEST_ACTOR_FILENAME = "best_actor.pt"
 BEST_CRITIC_FILENAME = "best_critic.pt"
 REPLAY_BUFFER_FILENAME = "replay_buffer.pt"
 
-# Normalization Constants (15-D Canonical English)
+# Normalization Constants (15-D Canonical State Space)
 NORM_MONTH = 12.0
 NORM_DAY = 31.0
 NORM_DAYS_IN_TRANSIT = 15.0
@@ -46,8 +45,6 @@ NORM_ACTUAL_QUALITY = 100.0
 NORM_DISRUPTION_ACTIVE = 1.0
 NORM_ESTIMATED_ARRIVAL_QUALITY = 100.0
 
-REWARD_SCALE_DIVISOR = 500.0
-
 # Environmental Physics & Reliability Constants
 NOMINAL_TEMP_SETPOINT = 1.8
 NOMINAL_TEMP_MIN = 0.0
@@ -61,21 +58,10 @@ THERMAL_DRIFT_PROB = 0.04
 REEFER_BREAKDOWN_PROB = 0.01
 
 FEATURE_NAMES = [
-    "month",
-    "day",
-    "days_in_transit",
-    "deadline_sla_days",
-    "timeoff_sla_days",
-    "distance_remaining_km",
-    "initial_distance_km",
-    "transport_avg_velocity",
-    "qty_boxes",
-    "freight_value",
-    "temperature",
-    "humidity",
-    "actual_quality",
-    "disruption_active",
-    "estimated_arrival_quality",
+    "month", "day", "days_in_transit", "deadline_sla_days", "timeoff_sla_days",
+    "distance_remaining_km", "initial_distance_km", "transport_avg_velocity",
+    "qty_boxes", "freight_value", "temperature", "humidity",
+    "actual_quality", "disruption_active", "estimated_arrival_quality",
 ]
 
 ACTION_NAMES = {0: "WAIT", 1: "DEVIATE", 2: "DESTROY"}
@@ -135,20 +121,17 @@ def compute_derived_features(
 
 def compute_freight_value(qty_boxes: Union[int, float]) -> float:
     """Calculates contract freight revenue tariff: 300.0 + 3.00 * qty_boxes."""
-    return round(300.0 + (3.00 * float(qty_boxes)), 2)
+    return round(300.0 + 3.00 * float(qty_boxes), 2)
 
 
 def compute_direct_cost(action: int, state: Dict[str, Any]) -> float:
     """Calculates daily operating cost (EUR) for executing the given action."""
     qty_boxes = float(state.get("qty_boxes", 500.0))
     action_idx = int(action)
-
     if action_idx == 0:
-        if int(state.get("disruption_active", 0)) == 1:
-            return 30.0
-        return round(20.0 + (0.04 * qty_boxes), 2)
+        return 30.0 if int(state.get("disruption_active", 0)) == 1 else round(20.0 + 0.04 * qty_boxes, 2)
     if action_idx == 1:
-        return round(170.0 + (0.06 * qty_boxes), 2)
+        return round(170.0 + 0.06 * qty_boxes, 2)
     return 0.0
 
 
@@ -156,15 +139,9 @@ def compute_terminal_reward(
     state: Dict[str, Any], action: int, next_state: Dict[str, Any]
 ) -> Tuple[float, float]:
     """Calculates terminal contract settlement (raw EUR, scaled RL reward)."""
-    action_idx = int(action)
     qty_boxes = float(next_state.get("qty_boxes", state.get("qty_boxes", 500.0)))
-
-    if action_idx == 2:
-        prior_quality = float(state.get("actual_quality", 100.0))
-        if prior_quality < 25.0:
-            raw_reward = -(100.0 + 0.20 * qty_boxes)
-        else:
-            raw_reward = -(800.0 + 2.00 * qty_boxes)
+    if int(action) == 2:
+        raw_reward = -(100.0 + 0.20 * qty_boxes)
     else:
         dist_remaining = float(next_state.get("distance_remaining_km", 0.0))
         quality = float(next_state.get("actual_quality", 0.0))
@@ -187,14 +164,12 @@ def compute_reward(
     """Computes step or terminal transition reward (raw EUR, scaled RL reward)."""
     cost = compute_direct_cost(action, state)
     action_idx = int(action)
-
     if done:
         raw_reward, _ = compute_terminal_reward(state, action_idx, next_state)
         if action_idx != 2:
             raw_reward -= cost
     else:
         raw_reward = -cost
-
     return round(raw_reward, 2), round(raw_reward / REWARD_SCALE_DIVISOR, 4)
 
 
@@ -204,56 +179,44 @@ def extract_state_vector(data: Union[pd.Series, Dict[str, Any], np.ndarray]) -> 
         return data.astype(np.float32)
 
     def _get(key: str, default: float = 0.0) -> float:
-        if isinstance(data, (dict, pd.Series)) and key in data:
-            val = data[key]
-            if val is not None and not pd.isna(val):
-                try:
-                    return float(val)
-                except (ValueError, TypeError):
-                    pass
+        val = data[key] if isinstance(data, (dict, pd.Series)) and key in data else None
+        if val is not None and not pd.isna(val):
+            try:
+                return float(val)
+            except (ValueError, TypeError):
+                pass
         return default
 
-    month = _get("month", 6.0)
-    day = _get("day", 15.0)
     days_transit = _get("days_in_transit", 0.0)
     deadline_sla = _get("deadline_sla_days", 5.0)
     dist_remaining = _get("distance_remaining_km", 1000.0)
-    dist_initial = _get("initial_distance_km", max(dist_remaining, 1000.0))
     transport_v = _get("transport_avg_velocity", 50.0)
     boxes = _get("qty_boxes", 500.0)
-    freight_val = _get("freight_value", compute_freight_value(boxes))
     temp = _get("temperature", NOMINAL_TEMP_SETPOINT)
     humidity = _get("humidity", NOMINAL_HUMIDITY_SETPOINT)
     quality = _get("actual_quality", 95.0)
-    disruption = _get("disruption_active", 0.0)
 
     derived_timeoff, derived_lookahead = compute_derived_features(
-        distance_remaining_km=dist_remaining,
-        transport_avg_velocity=transport_v,
-        deadline_sla_days=deadline_sla,
-        days_in_transit=days_transit,
-        temperature=temp,
-        humidity=humidity,
-        actual_quality=quality,
+        dist_remaining, transport_v, deadline_sla, days_transit, temp, humidity, quality
     )
-    timeoff = _get("timeoff_sla_days", derived_timeoff) if "timeoff_sla_days" in data else derived_timeoff
-    lookahead_q = _get("estimated_arrival_quality", derived_lookahead) if "estimated_arrival_quality" in data else derived_lookahead
+    timeoff = _get("timeoff_sla_days", derived_timeoff)
+    lookahead_q = _get("estimated_arrival_quality", derived_lookahead)
 
     return np.array([
-        month / NORM_MONTH,
-        day / NORM_DAY,
+        _get("month", 6.0) / NORM_MONTH,
+        _get("day", 15.0) / NORM_DAY,
         days_transit / NORM_DAYS_IN_TRANSIT,
         deadline_sla / NORM_DEADLINE_SLA,
         np.clip(timeoff / NORM_TIMEOFF_SLA, CLIP_TIMEOFF_MIN, CLIP_TIMEOFF_MAX),
         dist_remaining / NORM_DISTANCE_KM,
-        dist_initial / NORM_INITIAL_DISTANCE_KM,
+        _get("initial_distance_km", max(dist_remaining, 1000.0)) / NORM_INITIAL_DISTANCE_KM,
         transport_v / NORM_TRANSPORT_AVG_VELOCITY,
         boxes / NORM_QTY_BOXES,
-        freight_val / NORM_FREIGHT_VALUE,
+        _get("freight_value", compute_freight_value(boxes)) / NORM_FREIGHT_VALUE,
         temp / NORM_TEMPERATURE,
         humidity / NORM_HUMIDITY,
         quality / NORM_ACTUAL_QUALITY,
-        float(disruption),
+        float(_get("disruption_active", 0.0)) / NORM_DISRUPTION_ACTIVE,
         lookahead_q / NORM_ESTIMATED_ARRIVAL_QUALITY,
     ], dtype=np.float32)
 
@@ -274,6 +237,6 @@ def denormalize_state_vector(vec: np.ndarray) -> Dict[str, float]:
         "temperature": round(float(vec[10] * NORM_TEMPERATURE), 1),
         "humidity": round(float(vec[11] * NORM_HUMIDITY), 1),
         "actual_quality": round(float(vec[12] * NORM_ACTUAL_QUALITY), 1),
-        "disruption_active": int(round(float(vec[13]))),
+        "disruption_active": int(round(float(vec[13] * NORM_DISRUPTION_ACTIVE))),
         "estimated_arrival_quality": round(float(vec[14] * NORM_ESTIMATED_ARRIVAL_QUALITY), 1),
     }

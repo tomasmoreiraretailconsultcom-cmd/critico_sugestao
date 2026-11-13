@@ -20,7 +20,6 @@ from domain import (
     BEST_CRITIC_FILENAME,
     CHECKPOINT_DIR,
     GAMMA,
-    HIDDEN_DIMS,
     REPLAY_BUFFER_FILENAME,
     TAU,
 )
@@ -29,30 +28,26 @@ from train_online.train_online_class import OnlineRLAgent
 from training_plots_utils import ONLINE_HISTORY_FILE, plot_online_metrics, save_history
 
 # Configuration & Hyperparameters (Phase 2)
-EPISODES = 20_000
+EPISODES = 2_000
 BATCH_SIZE = 256
 TRAIN_STEPS_PER_STEP = 1
 LEARNING_RATE_ACTOR = 1e-4
 LEARNING_RATE_CRITIC = 2e-4
 LEARNING_RATE_ALPHA = 3e-4
-CQL_ALPHA = 0.0
-TARGET_ENTROPY_RATIO = 0.8
+CQL_ALPHA = 0.1
+TARGET_ENTROPY_RATIO = 0.35
 
 ONLINE_PREFIX = "online_"
-SAVE_FREQ = 10
+SAVE_FREQ = 200
 SEED = 42
 
 
 def _classify_outcome(state_info: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
-    dist_rest = state_info.get("distance_remaining_km", 0.0)
-    qual_final = state_info.get("actual_quality", 0.0)
-    last_action = history[-1].get("action_name", "") if history else ""
-
-    if dist_rest <= 0 and qual_final >= 25.0:
+    if state_info.get("distance_remaining_km", 0.0) <= 0 and state_info.get("actual_quality", 0.0) >= 25.0:
         return "DELIVERED"
-    if last_action == "DESTROY":
+    if history and history[-1].get("action_name", "") == "DESTROY":
         return "CUT-LOSS"
-    if qual_final < 25.0:
+    if state_info.get("actual_quality", 0.0) < 25.0:
         return "SPOILED"
     return "TIMEOUT"
 
@@ -60,12 +55,8 @@ def _classify_outcome(state_info: Dict[str, Any], history: List[Dict[str, Any]])
 def train_online() -> None:
     print("=" * 75)
     print("   DISCRETE SAC + CQL DIGITAL TWIN ONLINE TRAINING (PHASE 2)")
-    print(f"   Architecture Dims:   {HIDDEN_DIMS}")
-    print(f"   Offline Weights:     {BEST_ACTOR_FILENAME} & {BEST_CRITIC_FILENAME}")
-    print(f"   Replay Buffer:       {REPLAY_BUFFER_FILENAME}")
-    print(f"   Episodes:            {EPISODES}")
-    print(f"   Batch Size:          {BATCH_SIZE}")
-    print(f"   CQL Alpha:           {CQL_ALPHA}")
+    print(f"   Weights: {BEST_ACTOR_FILENAME}, {BEST_CRITIC_FILENAME} | Buffer: {REPLAY_BUFFER_FILENAME}")
+    print(f"   Episodes: {EPISODES} | Batch Size: {BATCH_SIZE} | CQL Alpha: {CQL_ALPHA}")
     print("=" * 75)
 
     agent = OnlineRLAgent(
@@ -73,7 +64,6 @@ def train_online() -> None:
         actor_filename=BEST_ACTOR_FILENAME,
         critic_filename=BEST_CRITIC_FILENAME,
         buffer_filename=REPLAY_BUFFER_FILENAME,
-        hidden_dims=HIDDEN_DIMS,
         cql_alpha=CQL_ALPHA,
         learning_rate_actor=LEARNING_RATE_ACTOR,
         learning_rate_critic=LEARNING_RATE_CRITIC,
@@ -87,26 +77,13 @@ def train_online() -> None:
     start_time = time.time()
     total_transitions = 0
     outcome_counts = {"DELIVERED": 0, "CUT-LOSS": 0, "SPOILED": 0, "TIMEOUT": 0}
-    online_history: Dict[str, List[Any]] = {
-        "episode": [],
-        "reward": [],
-        "steps": [],
-        "outcome": [],
-        "final_quality": [],
-        "critic_loss": [],
-        "actor_loss": [],
-    }
-
-    print("\n" + "=" * 75)
-    print("   STARTING ONLINE SIMULATION TRAINING LOOP")
-    print("=" * 75)
+    keys = ("episode", "reward", "steps", "outcome", "final_quality", "critic_loss", "actor_loss")
+    online_history: Dict[str, List[Any]] = {k: [] for k in keys}
 
     for ep in range(1, EPISODES + 1):
         _, state_info = env.reset()
-        ep_reward = 0.0
-        ep_steps = 0
-        ep_critic_losses: List[float] = []
-        ep_actor_losses: List[float] = []
+        ep_reward, ep_steps = 0.0, 0
+        ep_c_losses, ep_a_losses = [], []
 
         while not env.is_done:
             action = agent.act(state_info, evaluate=False)
@@ -116,8 +93,8 @@ def train_online() -> None:
             agent.record_transition(state_info, action, reward, next_state, done)
             metrics = agent.train_step(batch_size=BATCH_SIZE, num_steps=TRAIN_STEPS_PER_STEP)
             if "critic_loss" in metrics:
-                ep_critic_losses.append(metrics["critic_loss"])
-                ep_actor_losses.append(metrics["actor_loss"])
+                ep_c_losses.append(metrics["critic_loss"])
+                ep_a_losses.append(metrics["actor_loss"])
 
             ep_reward += reward
             ep_steps += 1
@@ -127,8 +104,8 @@ def train_online() -> None:
         outcome = _classify_outcome(state_info, env.history)
         outcome_counts[outcome] += 1
         qual_final = float(state_info.get("actual_quality", 0.0))
-        c_loss = float(np.mean(ep_critic_losses)) if ep_critic_losses else 0.0
-        a_loss = float(np.mean(ep_actor_losses)) if ep_actor_losses else 0.0
+        c_loss = float(np.mean(ep_c_losses)) if ep_c_losses else 0.0
+        a_loss = float(np.mean(ep_a_losses)) if ep_a_losses else 0.0
 
         print(
             f"Ep [{ep:03d}/{EPISODES:03d}] Steps: {ep_steps:02d} "
@@ -137,31 +114,18 @@ def train_online() -> None:
             f"| ActorLoss: {a_loss:.4f} | Buffer: {len(agent.buffer)}"
         )
 
-        online_history["episode"].append(ep)
-        online_history["reward"].append(float(ep_reward))
-        online_history["steps"].append(ep_steps)
-        online_history["outcome"].append(outcome)
-        online_history["final_quality"].append(qual_final)
-        online_history["critic_loss"].append(c_loss)
-        online_history["actor_loss"].append(a_loss)
+        for k, v in zip(keys, (ep, float(ep_reward), ep_steps, outcome, qual_final, c_loss, a_loss)):
+            online_history[k].append(v)
 
         if ep % SAVE_FREQ == 0 or ep == EPISODES:
             saved = agent.save_checkpoints(prefix=ONLINE_PREFIX)
             print(f" [Saved Checkpoint] -> {saved['actor']}")
 
-    elapsed = time.time() - start_time
     delivered = outcome_counts["DELIVERED"]
     print("\n" + "=" * 75)
-    print("   ONLINE TRAINING BOOTSTRAP COMPLETED")
-    print("=" * 75)
-    print(f"Total Simulation Time:  {elapsed:.1f}s")
-    print(f"Episodes Simulated:     {EPISODES}")
-    print(f"Transitions Collected:  {total_transitions}")
-    print(f"Successful Deliveries:  {delivered}/{EPISODES} ({delivered / EPISODES * 100:.1f}%)")
-    print(f"Responsible Cut-Loss:   {outcome_counts['CUT-LOSS']}/{EPISODES}")
-    print(f"Cargo Spoiled:          {outcome_counts['SPOILED']}/{EPISODES}")
-    print(f"Final Buffer Capacity:  {len(agent.buffer)} (Online Samples: {agent.buffer.online_size})")
-    print(f"Checkpoints Exported:   {CHECKPOINT_DIR}/{ONLINE_PREFIX}*")
+    print(f"ONLINE TRAINING COMPLETED in {time.time() - start_time:.1f}s | Transitions: {total_transitions}")
+    print(f"Delivered: {delivered}/{EPISODES} ({delivered / EPISODES * 100:.1f}%) | Cut-Loss: {outcome_counts['CUT-LOSS']} | Spoiled: {outcome_counts['SPOILED']}")
+    print(f"Buffer: {len(agent.buffer)} (Online: {agent.buffer.online_size}) | Checkpoints: {CHECKPOINT_DIR}/{ONLINE_PREFIX}*")
     print("=" * 75)
 
     save_history(online_history, ONLINE_HISTORY_FILE)

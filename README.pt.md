@@ -12,7 +12,7 @@ Ao contrário de formulações baseadas em posse da carga (onde o agente compra 
 3. **Liquidação contratual na terminação ($r_{\text{terminal}}$)**:
    - Na entrega bem-sucedida no cais do cliente, a transportadora recebe a receita de frete (ponderada pela frescura) deduzida de penalizações por atraso (SLA), subtraindo os custos operacionais de condução do último dia.
    - Em caso de rejeição no cais por carga estragada, perde 100% do frete e responde por danos e taxas de descarte, subtraindo os custos operacionais de condução do último dia.
-   - Na paragem de emergência com descarte de carga (`DESTROY`), paga taxa de descarte responsável (se estragada, `actual_quality < 25.0`) ou penalização por quebra contratual (se a carga ainda estava viável, `actual_quality >= 25.0`).
+   - Na paragem de emergência com descarte de carga (`DESTROY`), a transportadora paga uma taxa estática de descarte por caixa: $-(100.0 + 0.20 \times \text{qty\_boxes})\text{ €}$.
 
 ### As 3 Ações Operacionais Discretas
 * **`0: ESPERAR / Condução Padrão`**: Avançar pela rota planeada sob protocolos operacionais normais.
@@ -90,10 +90,8 @@ Os valores contratuais de liquidação bruta ($\text{settlement}$) são:
    $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
 
 3. **Abate de Emergência (`action == 2: DESTROY`)**:
-   * **Corte responsável de perdas** (carga já arruinada, `actual_quality < 25.0`):
-     $$\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$$
-   * **Quebra contratual precipitada** (carga ainda comercialmente viável, `actual_quality >= 25.0`):
-     $$\text{settlement} = -(800.0 + 2.00 \times \text{qty\_boxes})$$
+   Taxa estática de descarte por caixa, independente da qualidade atual:
+   $$\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$$
 
 ### 3.3 Implementação de Referência (`domain.py`)
 ```python

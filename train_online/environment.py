@@ -104,7 +104,6 @@ class DeliveryEnvironment:
         transport_vel = float(self.rng.choice([30.0, 40.0, 50.0, 65.0, 75.0, 85.0, 90.0]))
         daily_cap = max(100.0, transport_vel * 8.0)
         boxes = int(self.rng.choice([150, 300, 500, 600, 800, 1000, 1200]))
-
         temp = self._sample_uniform(NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX)
         humidity = self._sample_uniform(NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX)
 
@@ -113,33 +112,20 @@ class DeliveryEnvironment:
             sla = int(np.clip(round(dist / daily_cap) + self.rng.integers(1, 4), 3, 12))
             quality = self._sample_uniform(94.0, 99.5)
         else:
-            case = self.rng.choice(
-                ["near_destination", "thermal_hygro_shock", "dead_cargo", "sla_distress", "wide_sla"]
-            )
+            case = self.rng.choice(["near_destination", "thermal_hygro_shock", "dead_cargo", "sla_distress", "wide_sla"])
             if case == "near_destination":
-                dist = self._sample_uniform(0.0, 150.0)
-                sla = int(self.rng.integers(1, 5))
-                quality = self._sample_uniform(15.0, 95.0)
+                dist, sla, quality = self._sample_uniform(0.0, 150.0), int(self.rng.integers(1, 5)), self._sample_uniform(15.0, 95.0)
             elif case == "thermal_hygro_shock":
-                dist = self._sample_uniform(600.0, 1800.0)
-                sla = int(self.rng.integers(3, 8))
+                dist, sla, quality = self._sample_uniform(600.0, 1800.0), int(self.rng.integers(3, 8)), self._sample_uniform(40.0, 85.0)
                 temp = float(self.rng.choice([self.rng.uniform(-5.0, -0.5), self.rng.uniform(22.0, 40.0)]))
                 humidity = float(self.rng.choice([self.rng.uniform(15.0, 50.0), self.rng.uniform(94.0, 100.0)]))
-                quality = self._sample_uniform(40.0, 85.0)
             elif case == "dead_cargo":
-                dist = self._sample_uniform(400.0, 1500.0)
-                sla = int(self.rng.integers(3, 8))
-                temp = self._sample_uniform(22.0, 36.0)
-                humidity = self._sample_uniform(80.0, 98.0)
-                quality = self._sample_uniform(0.0, 25.0)
+                dist, sla = self._sample_uniform(400.0, 1500.0), int(self.rng.integers(3, 8))
+                temp, humidity, quality = self._sample_uniform(22.0, 36.0), self._sample_uniform(80.0, 98.0), self._sample_uniform(0.0, 25.0)
             elif case == "sla_distress":
-                dist = self._sample_uniform(1400.0, 2200.0)
-                sla = int(self.rng.integers(1, 3))
-                quality = self._sample_uniform(85.0, 98.0)
+                dist, sla, quality = self._sample_uniform(1400.0, 2200.0), int(self.rng.integers(1, 3)), self._sample_uniform(85.0, 98.0)
             else:
-                dist = self._sample_uniform(400.0, 900.0)
-                sla = int(self.rng.integers(10, 15))
-                quality = self._sample_uniform(90.0, 99.0)
+                dist, sla, quality = self._sample_uniform(400.0, 900.0), int(self.rng.integers(10, 15)), self._sample_uniform(90.0, 99.0)
 
         return {
             "initial_distance_km": dist,
@@ -155,8 +141,19 @@ class DeliveryEnvironment:
         }
 
     def _step_thermal_physics(self, prev_temp: float, prev_humidity: float) -> Tuple[float, float]:
-        """Samples next container temperature and humidity across 3 operational modes."""
+        """Samples next container temperature and humidity across 3 operational modes with fault persistence."""
         roll = float(self.rng.random())
+
+        if prev_temp > 18.0 and roll < 0.85:
+            temp = float(np.clip(prev_temp * 0.85 + 4.5 + self.rng.normal(0.0, 1.2), 22.0, 40.0))
+            if prev_humidity < 85.0:
+                humidity = float(np.clip(prev_humidity + self.rng.normal(0.0, 2.0), 15.0, 50.0))
+            elif prev_humidity > 92.0:
+                humidity = float(np.clip(prev_humidity + self.rng.normal(0.0, 1.0), 93.0, 100.0))
+            else:
+                humidity = float(self.rng.choice([self.rng.uniform(20.0, 45.0), self.rng.uniform(93.0, 100.0)]))
+            return round(temp, 1), round(humidity, 1)
+
         if roll < self.reefer_breakdown_prob:
             temp = self._sample_uniform(22.0, 38.0)
             humidity = float(self.rng.choice([self.rng.uniform(20.0, 40.0), self.rng.uniform(93.0, 100.0)]))
@@ -167,20 +164,17 @@ class DeliveryEnvironment:
             humidity = float(self.rng.choice([self.rng.uniform(70.0, 84.0), self.rng.uniform(93.0, 98.0)]))
             return round(temp, 1), round(humidity, 1)
 
-        target_t = prev_temp * 0.7 + NOMINAL_TEMP_SETPOINT * 0.3 + float(self.rng.normal(0.0, 0.25))
-        target_h = prev_humidity * 0.7 + NOMINAL_HUMIDITY_SETPOINT * 0.3 + float(self.rng.normal(0.0, 0.7))
-        temp = float(np.clip(target_t, NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX))
-        humidity = float(np.clip(target_h, NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX))
+        t_lo, t_hi = (NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX) if NOMINAL_TEMP_MIN <= prev_temp <= NOMINAL_TEMP_MAX else (-5.0, 40.0)
+        h_lo, h_hi = (NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX) if NOMINAL_HUMIDITY_MIN <= prev_humidity <= NOMINAL_HUMIDITY_MAX else (15.0, 100.0)
+        temp = float(np.clip(prev_temp * 0.7 + NOMINAL_TEMP_SETPOINT * 0.3 + self.rng.normal(0.0, 0.25), t_lo, t_hi))
+        humidity = float(np.clip(prev_humidity * 0.7 + NOMINAL_HUMIDITY_SETPOINT * 0.3 + self.rng.normal(0.0, 0.7), h_lo, h_hi))
         return round(temp, 1), round(humidity, 1)
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
         """Executes one daily transition for action in {0: WAIT, 1: DEVIATE, 2: DESTROY}."""
         if self.is_done:
             return extract_state_vector(self.current_state), 0.0, True, {
-                "raw_reward": 0.0,
-                "state": self.current_state,
-                "state_dict": self.current_state,
-                "status": "already_done",
+                "raw_reward": 0.0, "state": self.current_state, "state_dict": self.current_state, "status": "already_done"
             }
 
         s = self.current_state
@@ -189,30 +183,24 @@ class DeliveryEnvironment:
         speed_ratio = transport_v / 50.0
 
         if action_idx == 1:
-            advance_km = float(self.rng.uniform(580.0, 660.0)) * speed_ratio
-            disruption = 0
+            advance_km, disruption = float(self.rng.uniform(580.0, 660.0)) * speed_ratio, 0
         elif action_idx == 2:
-            advance_km = 0.0
-            disruption = 0
+            advance_km, disruption = 0.0, 0
         elif s["disruption_active"] == 1:
             advance_km = float(self.rng.uniform(0.0, 50.0)) * speed_ratio
-            disruption = 0 if self.rng.random() < 0.35 else 1
+            disruption = int(self.rng.random() >= 0.35)
         else:
             advance_km = float(self.rng.uniform(380.0, 440.0)) * speed_ratio
-            disruption = 1 if self.rng.random() < 0.10 else 0
+            disruption = int(self.rng.random() < 0.10)
 
-        dist_left = (
-            max(0.0, s["distance_remaining_km"] - advance_km)
-            if action_idx != 2
-            else float(s["distance_remaining_km"])
-        )
+        dist_left = max(0.0, s["distance_remaining_km"] - advance_km) if action_idx != 2 else float(s["distance_remaining_km"])
         days_in_transit = s["days_in_transit"] + 1
+        decay = compute_decay_rate(float(s["temperature"]), float(s["humidity"]))
+        quality = max(0.0, float(s["actual_quality"]) - decay) if action_idx != 2 else 0.0
         temp, humidity = self._step_thermal_physics(float(s["temperature"]), float(s["humidity"]))
-        decay = compute_decay_rate(temp, humidity)
-        quality = max(0.0, s["actual_quality"] - decay) if action_idx != 2 else 0.0
 
-        next_s = dict(s)
-        next_s.update({
+        self.current_state = {
+            **s,
             "action_idx": action_idx,
             "step_day": int(s.get("step_day", 1)) + 1,
             "days_in_transit": days_in_transit,
@@ -223,8 +211,7 @@ class DeliveryEnvironment:
             "humidity": humidity,
             "actual_quality": round(quality, 1),
             "disruption_active": disruption,
-        })
-        self.current_state = next_s
+        }
         self._update_derived_features()
 
         self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
@@ -240,9 +227,7 @@ class DeliveryEnvironment:
         })
 
         return extract_state_vector(self.current_state), scaled_reward, self.is_done, {
-            "raw_reward": raw_reward,
-            "state": self.current_state,
-            "state_dict": self.current_state,
+            "raw_reward": raw_reward, "state": self.current_state, "state_dict": self.current_state
         }
 
     def _update_derived_features(self) -> None:

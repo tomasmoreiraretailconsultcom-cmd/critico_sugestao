@@ -15,6 +15,7 @@ from domain import (
     NOMINAL_HUMIDITY_MIN,
     NOMINAL_TEMP_MAX,
     NOMINAL_TEMP_MIN,
+    compute_decay_rate,
     compute_freight_value,
 )
 from train_online.environment import DeliveryEnvironment
@@ -43,7 +44,7 @@ def _sample_order_profile(
         quality = _sample_uniform(rng, 94.0, 99.5)
         disruption_active = int(rng.random() < 0.10)
     elif order_idx <= 1020:
-        dist_total = _sample_uniform(rng, 600.0, 1800.0)
+        dist_total = _sample_uniform(rng, 450.0, 1800.0)
         dist_remaining = dist_total
         transport_v = float(rng.choice(VELOCITY_POOL))
         daily_cap = max(100.0, transport_v * 8.0)
@@ -56,7 +57,7 @@ def _sample_order_profile(
         elif sub_type == "scorching_heat":
             temp = _sample_uniform(rng, 25.0, 40.0)
             humidity = _sample_uniform(rng, 85.0, 98.0)
-            quality = _sample_uniform(rng, 45.0, 80.0)
+            quality = _sample_uniform(rng, 55.0, 95.0)
         elif sub_type == "bone_dry":
             temp = _sample_uniform(rng, 8.0, 16.0)
             humidity = _sample_uniform(rng, 15.0, 35.0)
@@ -124,22 +125,42 @@ def _sample_order_profile(
 
 def _select_behavior_action(state: Dict[str, Any], rng: np.random.Generator) -> int:
     """Noisy expert behavioral policy for offline batch transition generation."""
-    dist_remaining = state["distance_remaining_km"]
-    temp = state["temperature"]
-    quality = state["actual_quality"]
-    lookahead_q = state["estimated_arrival_quality"]
-    disruption = state["disruption_active"]
-    timeoff_sla = state["timeoff_sla_days"]
-
+    dist_remaining = float(state["distance_remaining_km"])
     if dist_remaining <= 0.0:
         return 0
-    if (temp > 20.0 and lookahead_q <= 5.0) or quality < 25.0 or (lookahead_q == 0.0 and dist_remaining > 300.0):
-        return 2 if rng.random() < 0.92 else (1 if rng.random() < 0.5 else 0)
+
+    temp = float(state["temperature"])
+    humidity = float(state["humidity"])
+    quality = float(state["actual_quality"])
+    disruption = int(state["disruption_active"])
+    timeoff_sla = float(state["timeoff_sla_days"])
+    transport_v = float(state["transport_avg_velocity"])
+    speed_ratio = transport_v / 50.0
+
+    wait_daily_km = 410.0 * speed_ratio
+    deviate_daily_km = 620.0 * speed_ratio
+    days_wait = int(np.ceil(dist_remaining / wait_daily_km))
+    days_deviate = int(np.ceil(dist_remaining / deviate_daily_km))
+
+    decay = compute_decay_rate(temp, humidity)
+    qual_wait = max(0.0, quality - days_wait * decay)
+    qual_deviate = max(0.0, quality - days_deviate * decay)
+
+    # 1. Cargo is already spoiled or doomed even under express bypass (DEVIATE)
+    if quality < 25.0 or (temp > 18.0 and qual_deviate < 25.0) or (qual_deviate < 20.0 and dist_remaining > 250.0):
+        return 2 if rng.random() < 0.94 else (1 if rng.random() < 0.5 else 0)
+
+    # 2. Thermal emergency / drift where DEVIATE saves days and preserves viable cargo
+    if (temp > 7.5 or decay >= 6.0) and days_deviate < days_wait and qual_deviate >= 25.0:
+        return 1 if rng.random() < 0.90 else 0
+
+    # 3. Active roadblock or SLA deficit where DEVIATE recovers schedule
     if disruption == 1:
-        return 1 if rng.random() < 0.82 else 0
-    if timeoff_sla < 0.0:
-        return 1 if rng.random() < 0.75 else 0
-    return 0 if rng.random() < 0.90 else (1 if rng.random() < 0.75 else 2)
+        return 1 if rng.random() < 0.85 else 0
+    if timeoff_sla < 0.0 and days_deviate < days_wait:
+        return 1 if rng.random() < 0.80 else 0
+
+    return 0 if rng.random() < 0.92 else (1 if rng.random() < 0.80 else 2)
 
 
 def generate_dataset(

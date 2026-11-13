@@ -12,7 +12,7 @@ Unlike cargo-ownership formulations where agents buy, hold, and sell wholesale m
 3. **Contract settlement occurs at termination ($r_{\text{terminal}}$)**:
    - On successful delivery at the customer dock, the carrier collects the freight revenue (modulated by cargo freshness) minus late delivery SLA penalties, deducting the final day's operating costs.
    - If cargo arrives spoiled or dock rejection occurs, the carrier forfeits 100% of the freight and incurs disposal/damage liabilities, deducting the final day's operating costs.
-   - If the delivery is aborted in-transit via emergency scrapping (`DESTROY`), the carrier pays a quarantine disposal fee (responsible loss-cut if spoiled, `actual_quality < 25.0`) or heavy contract breach damages (if discarded while viable, `actual_quality >= 25.0`).
+   - If the delivery is aborted in-transit via emergency scrapping (`DESTROY`), the carrier pays a static per-box disposal fee: $-(100.0 + 0.20 \times \text{qty\_boxes})\text{ €}$.
 
 ### The 3 Discrete Operational Actions
 * **`0: WAIT / Standard Drive`**: Proceed along the planned route under standard operating protocols.
@@ -120,10 +120,8 @@ The contractual settlement amounts are:
    $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
 
 3. **Emergency Scrapping (`action == 2: DESTROY`)**:
-   * **Responsible cut-loss** (cargo was already ruined, `actual_quality < 25.0`):
-     $$\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$$
-   * **Reckless contract breach** (cargo was still viable, `actual_quality >= 25.0`):
-     $$\text{settlement} = -(800.0 + 2.00 \times \text{qty\_boxes})$$
+   Static per-box disposal fee regardless of current cargo quality:
+   $$\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$$
 
 ### 3.3 Reference Implementation (`domain.py`)
 ```python

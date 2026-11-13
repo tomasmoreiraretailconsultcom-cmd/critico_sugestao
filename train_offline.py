@@ -18,7 +18,6 @@ from domain import (
     BEST_CRITIC_FILENAME,
     CHECKPOINT_DIR,
     GAMMA,
-    HIDDEN_DIMS,
     NUM_ACTIONS,
     REPLAY_BUFFER_FILENAME,
     REWARD_SCALE_DIVISOR,
@@ -57,28 +56,22 @@ FORCE_CPU = False
 def _build_tensor_dataset(df: pd.DataFrame, target_orders: Set[str]) -> TensorDataset:
     """Converts grouped order trajectories into a PyTorch TensorDataset."""
     s_list, a_list, r_list, ns_list, d_list = [], [], [], [], []
-    sub_df = df[df["order_id"].isin(target_orders)]
+    zero_state = np.zeros(STATE_DIM, dtype=np.float32)
 
-    for _, group in sub_df.groupby("order_id", sort=False):
+    for _, group in df[df["order_id"].isin(target_orders)].groupby("order_id", sort=False):
         group = group.sort_values("step_day").reset_index(drop=True)
         n = len(group)
+        states = [extract_state_vector(group.iloc[i]) for i in range(n)]
         for i in range(n):
             row = group.iloc[i]
             is_last = row["is_last_step"]
             done = is_last.strip().lower() in ("true", "1") if isinstance(is_last, str) else bool(is_last)
-
-            if done or i == n - 1:
-                ns = np.zeros(STATE_DIM, dtype=np.float32)
-                d_val = 1.0
-            else:
-                ns = extract_state_vector(group.iloc[i + 1])
-                d_val = 0.0
-
-            s_list.append(extract_state_vector(row))
+            terminal = done or i == n - 1
+            s_list.append(states[i])
             a_list.append(int(row["action_idx"]))
             r_list.append(float(row.get("reward_scaled", row.get("reward", 0.0) / REWARD_SCALE_DIVISOR)))
-            ns_list.append(ns)
-            d_list.append(d_val)
+            ns_list.append(zero_state if terminal else states[i + 1])
+            d_list.append(1.0 if terminal else 0.0)
 
     return TensorDataset(
         torch.tensor(np.array(s_list), dtype=torch.float32),
@@ -98,10 +91,8 @@ def load_offline_dataset(
 
     unique_orders = list(df["order_id"].unique())
     np.random.default_rng(seed).shuffle(unique_orders)
-
     n_val = int(len(unique_orders) * val_split)
-    val_orders = set(unique_orders[:n_val])
-    train_orders = set(unique_orders[n_val:])
+    val_orders, train_orders = set(unique_orders[:n_val]), set(unique_orders[n_val:])
 
     return (
         _build_tensor_dataset(df, train_orders),
@@ -113,13 +104,7 @@ def load_offline_dataset(
 
 def _to_batch(tensors: Tuple[torch.Tensor, ...], device: torch.device) -> Batch:
     s, a, r, ns, d = tensors
-    return Batch(
-        states=s.to(device),
-        actions=a.to(device),
-        rewards=r.to(device),
-        next_states=ns.to(device),
-        dones=d.to(device),
-    )
+    return Batch(s.to(device), a.to(device), r.to(device), ns.to(device), d.to(device))
 
 
 def _update_networks(
@@ -154,8 +139,7 @@ def _update_networks(
     target_critic.soft_update()
 
     with torch.no_grad():
-        min_q = critic.min_q(batch.states)
-        expected_q = (actor_out.probs * min_q).sum(dim=-1).mean().item()
+        expected_q = (actor_out.probs * critic.min_q(batch.states)).sum(dim=-1).mean().item()
 
     return {
         "critic_loss": critic_loss.item(),
@@ -170,41 +154,21 @@ def train_offline() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() and not FORCE_CPU else "cpu")
     print("=" * 70)
     print("   DISCRETE SAC + CQL OFFLINE TRAINING (PHASE 1)")
-    print(f"   Device:             {device}")
-    print(f"   Dataset:            {DATASET_PATH}")
-    print(f"   Epochs:             {EPOCHS}")
-    print(f"   Batch Size:         {BATCH_SIZE}")
-    print(f"   Actor LR:           {LEARNING_RATE_ACTOR}")
-    print(f"   Critic LR:          {LEARNING_RATE_CRITIC}")
-    print(f"   CQL Alpha:          {CQL_ALPHA}")
+    print(f"   Device: {device} | Dataset: {DATASET_PATH}")
+    print(f"   Epochs: {EPOCHS} | Batch Size: {BATCH_SIZE} | Actor LR: {LEARNING_RATE_ACTOR} | Critic LR: {LEARNING_RATE_CRITIC} | CQL Alpha: {CQL_ALPHA}")
     print("=" * 70)
 
-    train_ds, val_ds, n_train_orders, n_val_orders = load_offline_dataset(
-        DATASET_PATH, val_split=VAL_SPLIT, seed=SEED
-    )
+    train_ds, val_ds, n_train_orders, n_val_orders = load_offline_dataset(DATASET_PATH)
     train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False)
-    print(
-        f"Dataset: {len(train_ds)} train transitions ({n_train_orders} orders), "
-        f"{len(val_ds)} val transitions ({n_val_orders} orders)."
-    )
+    print(f"Dataset: {len(train_ds)} train transitions ({n_train_orders} orders), {len(val_ds)} val transitions ({n_val_orders} orders).")
 
-    actor = DiscreteActor(STATE_DIM, NUM_ACTIONS, hidden_dims=HIDDEN_DIMS).to(device)
-    critic = TwinCritic(STATE_DIM, NUM_ACTIONS, hidden_dims=HIDDEN_DIMS).to(device)
+    actor = DiscreteActor(STATE_DIM, NUM_ACTIONS).to(device)
+    critic = TwinCritic(STATE_DIM, NUM_ACTIONS).to(device)
     target_critic = TargetNetwork(critic, tau=TAU)
-    entropy_tuner = EntropyTuner(
-        NUM_ACTIONS, initial_alpha=INITIAL_ALPHA, target_entropy_ratio=TARGET_ENTROPY_RATIO
-    ).to(device)
+    entropy_tuner = EntropyTuner(NUM_ACTIONS, initial_alpha=INITIAL_ALPHA, target_entropy_ratio=TARGET_ENTROPY_RATIO).to(device)
     cql = CQLRegularizer(cql_alpha=CQL_ALPHA, use_lagrange=USE_LAGRANGE).to(device)
-
-    loss_fn = DiscreteSACCQLLoss(
-        actor=actor,
-        critic=critic,
-        target_critic=target_critic,
-        entropy_tuner=entropy_tuner,
-        cql=cql,
-        gamma=GAMMA,
-    )
+    loss_fn = DiscreteSACCQLLoss(actor, critic, target_critic, entropy_tuner, cql=cql, gamma=GAMMA)
 
     critic_opt = torch.optim.Adam(critic.parameters(), lr=LEARNING_RATE_CRITIC)
     actor_opt = torch.optim.Adam(actor.parameters(), lr=LEARNING_RATE_ACTOR)
@@ -212,57 +176,32 @@ def train_offline() -> None:
 
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     best_val_loss = float("inf")
-    offline_history: Dict[str, List[float]] = {
-        "epoch": [],
-        "critic_loss": [],
-        "val_loss": [],
-        "actor_loss": [],
-        "cql_loss": [],
-        "expected_q": [],
-        "entropy": [],
-        "alpha": [],
-    }
+    keys = ("epoch", "critic_loss", "val_loss", "actor_loss", "cql_loss", "expected_q", "entropy", "alpha")
+    offline_history: Dict[str, List[float]] = {k: [] for k in keys}
 
     start_time = time.time()
     for epoch in range(1, EPOCHS + 1):
         actor.train()
         critic.train()
+        step_logs = [
+            _update_networks(_to_batch(tensors, device), loss_fn, actor, critic, target_critic, actor_opt, critic_opt, alpha_opt)
+            for tensors in train_loader
+        ]
 
-        critic_losses, actor_losses, cql_losses, entropies, q_expectations = [], [], [], [], []
-        for tensors in train_loader:
-            batch = _to_batch(tensors, device)
-            step_metrics = _update_networks(
-                batch, loss_fn, actor, critic, target_critic, actor_opt, critic_opt, alpha_opt
-            )
-            critic_losses.append(step_metrics["critic_loss"])
-            actor_losses.append(step_metrics["actor_loss"])
-            cql_losses.append(step_metrics["cql_loss"])
-            entropies.append(step_metrics["entropy"])
-            q_expectations.append(step_metrics["expected_q"])
-
-        val_losses = []
         with torch.no_grad():
-            for tensors in val_loader:
-                val_batch = _to_batch(tensors, device)
-                val_loss, _, _, _ = loss_fn.compute_critic_loss(val_batch)
-                val_losses.append(val_loss.item())
+            mean_val_loss = float(np.mean([
+                loss_fn.compute_critic_loss(_to_batch(tensors, device))[0].item()
+                for tensors in val_loader
+            ]))
 
-        mean_val_loss = float(np.mean(val_losses))
-        mean_critic_loss = float(np.mean(critic_losses))
-        mean_actor_loss = float(np.mean(actor_losses))
-        mean_cql_loss = float(np.mean(cql_losses))
-        mean_entropy = float(np.mean(entropies))
-        mean_q = float(np.mean(q_expectations))
-        current_alpha = float(entropy_tuner.alpha.item())
-
-        offline_history["epoch"].append(epoch)
-        offline_history["critic_loss"].append(mean_critic_loss)
-        offline_history["val_loss"].append(mean_val_loss)
-        offline_history["actor_loss"].append(mean_actor_loss)
-        offline_history["cql_loss"].append(mean_cql_loss)
-        offline_history["expected_q"].append(mean_q)
-        offline_history["entropy"].append(mean_entropy)
-        offline_history["alpha"].append(current_alpha)
+        epoch_record = {
+            "epoch": epoch,
+            "val_loss": mean_val_loss,
+            "alpha": float(entropy_tuner.alpha.item()),
+            **{k: float(np.mean([m[k] for m in step_logs])) for k in ("critic_loss", "actor_loss", "cql_loss", "expected_q", "entropy")},
+        }
+        for k in keys:
+            offline_history[k].append(epoch_record[k])
 
         if mean_val_loss < best_val_loss:
             best_val_loss = mean_val_loss
@@ -272,26 +211,23 @@ def train_offline() -> None:
         if epoch % EVAL_FREQ == 0 or epoch == EPOCHS:
             print(
                 f"Epoch [{epoch:03d}/{EPOCHS:03d}] "
-                f"CriticLoss: {mean_critic_loss:.4f} "
+                f"CriticLoss: {epoch_record['critic_loss']:.4f} "
                 f"| ValLoss: {mean_val_loss:.4f} (Best: {best_val_loss:.4f}) "
-                f"| ActorLoss: {mean_actor_loss:.4f} "
-                f"| CQL: {mean_cql_loss:.4f} "
-                f"| H: {mean_entropy:.3f} "
-                f"| Alpha: {current_alpha:.4f}"
+                f"| ActorLoss: {epoch_record['actor_loss']:.4f} "
+                f"| CQL: {epoch_record['cql_loss']:.4f} "
+                f"| H: {epoch_record['entropy']:.3f} "
+                f"| Alpha: {epoch_record['alpha']:.4f}"
             )
 
     buffer = ReplayBuffer(state_dim=STATE_DIM, capacity=100_000)
-    s, a, r, ns, d = train_ds.tensors
-    buffer.extend(s, a, r, ns, d, is_online=False)
+    buffer.extend(*train_ds.tensors, is_online=False)
     buffer_save_path = os.path.join(CHECKPOINT_DIR, REPLAY_BUFFER_FILENAME)
     buffer.save(buffer_save_path)
     print(f"Initial ReplayBuffer saved to: {buffer_save_path} ({len(buffer)} offline transitions)")
 
-    elapsed = time.time() - start_time
     print("=" * 70)
-    print(f"Phase 1 Offline Training completed in {elapsed:.1f}s.")
-    print(f"Best Validation Loss: {best_val_loss:.4f}")
-    print(f"Checkpoints saved to: {CHECKPOINT_DIR}/")
+    print(f"Phase 1 Offline Training completed in {time.time() - start_time:.1f}s.")
+    print(f"Best Validation Loss: {best_val_loss:.4f} | Checkpoints: {CHECKPOINT_DIR}/")
     print("=" * 70)
 
     save_history(offline_history, OFFLINE_HISTORY_FILE)
