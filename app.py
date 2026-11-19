@@ -315,10 +315,7 @@ with st.sidebar:
     st.caption(f"**State Dimension:** {STATE_DIM} (Continuous Normalized)")
     st.caption(f"**Action Dimension:** {NUM_ACTIONS} (Discrete: WAIT, DEVIATE, DESTROY)")
     st.caption(f"**Replay Buffer Capacity:** {len(agent.buffer):,} transitions")
-    st.caption(f"**Online Experiences Added:** {agent.buffer.online_size:,}")
-
-    st.markdown("---")
-    st.button("🔄 Reset Journey to Start", on_click=reset_simulation, use_container_width=True)
+    st.caption(f"**Experiences Added:** {agent.buffer.online_size:,}")
 
 
 # ==============================================================================
@@ -438,7 +435,8 @@ with col_state:
         else:
             st.warning("🏁 Delivery completed or terminated.")
     with btn_col2:
-        st.checkbox("Mark Delivery as Concluded (Done)", key="is_done")
+        st.button("🔄 Reset Journey to Start", on_click=reset_simulation, use_container_width=True)
+    st.checkbox("Mark Delivery as Concluded (Done)", key="is_done")
 
 
 current_state_dict = {
