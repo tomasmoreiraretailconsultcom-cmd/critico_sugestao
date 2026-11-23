@@ -22,6 +22,7 @@ from domain import (
     GAMMA,
     REPLAY_BUFFER_FILENAME,
     TAU,
+    classify_episode_outcome,
 )
 from train_online.environment import DeliveryEnvironment
 from train_online.train_online_class import OnlineRLAgent
@@ -42,16 +43,6 @@ SAVE_FREQ = 50
 SEED = 42
 VAL_EPISODES = 250
 VAL_BASE_SEED = 5_000
-
-
-def _classify_outcome(state_info: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
-    if state_info.get("distance_remaining_km", 0.0) <= 0 and state_info.get("actual_quality", 0.0) >= 25.0:
-        return "DELIVERED"
-    if history and history[-1].get("action_name", "") == "DESTROY":
-        return "CUT-LOSS"
-    if state_info.get("actual_quality", 0.0) < 25.0:
-        return "SPOILED"
-    return "TIMEOUT"
 
 
 def _evaluate_validation_return(
@@ -100,7 +91,7 @@ def train_online() -> None:
 
     start_time = time.time()
     total_transitions = 0
-    outcome_counts = {"DELIVERED": 0, "CUT-LOSS": 0, "SPOILED": 0, "TIMEOUT": 0}
+    outcome_counts = {"DELIVERED": 0, "DEVIATED": 0, "CUT-LOSS": 0, "SPOILED": 0, "TIMEOUT": 0}
     keys = ("episode", "reward", "steps", "outcome", "final_quality", "critic_loss", "actor_loss")
     online_history: Dict[str, List[Any]] = {k: [] for k in keys}
 
@@ -125,7 +116,7 @@ def train_online() -> None:
             total_transitions += 1
             state_info = next_state
 
-        outcome = _classify_outcome(state_info, env.history)
+        outcome = classify_episode_outcome(state_info, env.history)
         outcome_counts[outcome] += 1
         qual_final = float(state_info.get("actual_quality", 0.0))
         c_loss = float(np.mean(ep_c_losses)) if ep_c_losses else 0.0
@@ -157,17 +148,20 @@ def train_online() -> None:
                 )
 
     delivered = outcome_counts["DELIVERED"]
+    deviated = outcome_counts["DEVIATED"]
     print("\n" + "=" * 75)
     print(f"ONLINE TRAINING COMPLETED in {time.time() - start_time:.1f}s | Transitions: {total_transitions}")
-    print(f"Delivered: {delivered}/{EPISODES} ({delivered / EPISODES * 100:.1f}%) | Cut-Loss: {outcome_counts['CUT-LOSS']} | Spoiled: {outcome_counts['SPOILED']}")
+    print(
+        f"Delivered: {delivered}/{EPISODES} ({delivered / EPISODES * 100:.1f}%) "
+        f"| Deviated: {deviated} ({deviated / EPISODES * 100:.1f}%) "
+        f"| Cut-Loss: {outcome_counts['CUT-LOSS']} | Spoiled: {outcome_counts['SPOILED']}"
+    )
     print(f"Buffer: {len(agent.buffer)} (Online: {agent.buffer.online_size}) | Checkpoints: {CHECKPOINT_DIR}/{ONLINE_PREFIX}*")
     print("=" * 75)
 
     save_history(online_history, ONLINE_HISTORY_FILE)
     plot_online_metrics(online_history)
 
-
-main = train_online
 
 if __name__ == "__main__":
     train_online()

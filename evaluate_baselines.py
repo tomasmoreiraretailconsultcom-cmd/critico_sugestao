@@ -19,9 +19,11 @@ from domain import (
     BEST_ACTOR_FILENAME,
     BEST_CRITIC_FILENAME,
     CHECKPOINT_DIR,
+    PRIMARY_BUYER_QUALITY_THRESHOLD,
     REPLAY_BUFFER_FILENAME,
     ROOT_DIR,
-    compute_decay_rate,
+    SECONDARY_BUYER_QUALITY_THRESHOLD,
+    classify_episode_outcome,
 )
 from train_online.environment import DeliveryEnvironment
 from train_online.train_online_class import OnlineRLAgent
@@ -38,54 +40,14 @@ def fixed_wait_policy(_state: Dict[str, Any]) -> int:
 
 
 def heuristic_rule_policy(state: Dict[str, Any]) -> int:
-    """Deterministic domain-rule policy derived from _select_behavior_action."""
-    dist_remaining = float(state["distance_remaining_km"])
-    if dist_remaining <= 0.0:
-        return 0
-
-    temp = float(state["temperature"])
-    humidity = float(state["humidity"])
+    """Reactive rule-based baseline using only current cargo quality."""
     quality = float(state["actual_quality"])
-    disruption = int(state["disruption_active"])
-    timeoff_sla = float(state["timeoff_sla_days"])
-    est_arrival_q = float(state["estimated_arrival_quality"])
-    transport_v = float(state["transport_avg_velocity"])
-    speed_ratio = transport_v / 50.0
-
-    wait_daily_km = 410.0 * speed_ratio
-    deviate_daily_km = 620.0 * speed_ratio
-    days_wait = int(np.ceil(dist_remaining / wait_daily_km))
-    days_deviate = int(np.ceil(dist_remaining / deviate_daily_km))
-
-    decay = compute_decay_rate(temp, humidity)
-    qual_deviate = max(0.0, quality - days_deviate * decay)
-
-    # 1. Cargo is already spoiled or doomed even under express bypass (DESTROY)
-    if quality < 25.0 or (temp > 18.0 and qual_deviate < 25.0) or (qual_deviate < 20.0 and dist_remaining > 250.0):
+    primary_thresh = float(state.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD))
+    if quality < SECONDARY_BUYER_QUALITY_THRESHOLD:
         return 2
-
-    # 2. Thermal/decay/arrival quality emergency where DEVIATE saves days and preserves viable cargo
-    if (temp > 7.5 or decay >= 6.0 or est_arrival_q < 25.0) and days_deviate < days_wait and qual_deviate >= 25.0:
+    if quality < primary_thresh:
         return 1
-
-    # 3. Active roadblock or SLA deficit where DEVIATE recovers schedule
-    if disruption == 1:
-        return 1
-    if timeoff_sla < 0.0 and days_deviate < days_wait:
-        return 1
-
     return 0
-
-
-def _classify_outcome(state_info: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
-    """Classifies episode terminal outcome consistently with online training."""
-    if state_info.get("distance_remaining_km", 0.0) <= 0 and state_info.get("actual_quality", 0.0) >= 25.0:
-        return "DELIVERED"
-    if history and history[-1].get("action_name", "") == "DESTROY":
-        return "CUT-LOSS"
-    if state_info.get("actual_quality", 0.0) < 25.0:
-        return "SPOILED"
-    return "TIMEOUT"
 
 
 def evaluate_policy(
@@ -99,7 +61,7 @@ def evaluate_policy(
     scaled_rewards: List[float] = []
     final_qualities: List[float] = []
     step_counts: List[int] = []
-    outcomes = {"DELIVERED": 0, "CUT-LOSS": 0, "SPOILED": 0, "TIMEOUT": 0}
+    outcomes = {"DELIVERED": 0, "DEVIATED": 0, "CUT-LOSS": 0, "SPOILED": 0, "TIMEOUT": 0}
     action_counts = {0: 0, 1: 0, 2: 0}
 
     for ep_seed in seeds:
@@ -117,7 +79,7 @@ def evaluate_policy(
             ep_steps += 1
             state = info["state_dict"]
 
-        outcome = _classify_outcome(state, env.history)
+        outcome = classify_episode_outcome(state, env.history)
         outcomes[outcome] += 1
         raw_rewards.append(ep_raw_reward)
         scaled_rewards.append(ep_scaled_reward)
@@ -135,6 +97,7 @@ def evaluate_policy(
         "mean_scaled_reward": round(float(np.mean(scaled_rewards)), 4),
         "std_scaled_reward": round(float(np.std(scaled_rewards)), 4),
         "delivered_pct": round(outcomes["DELIVERED"] / n * 100.0, 2),
+        "deviated_pct": round(outcomes["DEVIATED"] / n * 100.0, 2),
         "cut_loss_pct": round(outcomes["CUT-LOSS"] / n * 100.0, 2),
         "spoiled_pct": round(outcomes["SPOILED"] / n * 100.0, 2),
         "timeout_pct": round(outcomes["TIMEOUT"] / n * 100.0, 2),
@@ -155,6 +118,7 @@ def _print_comparison_table(df: pd.DataFrame, raw_rewards_by_policy: Dict[str, L
         ("Std EUR", 9, ">"),
         ("Scaled R", 9, ">"),
         ("DELIV%", 7, ">"),
+        ("DIV%", 6, ">"),
         ("CUT%", 6, ">"),
         ("SPOIL%", 7, ">"),
         ("TIME%", 6, ">"),
@@ -180,6 +144,7 @@ def _print_comparison_table(df: pd.DataFrame, raw_rewards_by_policy: Dict[str, L
             f"{row['std_raw_reward_eur']:9.2f}",
             f"{row['mean_scaled_reward']:+9.4f}",
             f"{row['delivered_pct']:7.2f}",
+            f"{row['deviated_pct']:6.2f}",
             f"{row['cut_loss_pct']:6.2f}",
             f"{row['spoiled_pct']:7.2f}",
             f"{row['timeout_pct']:6.2f}",
@@ -247,13 +212,14 @@ def plot_baseline_comparison(
     ax2 = axes[0, 1]
     outcome_cols = [
         ("delivered_pct", "DELIVERED", "#2ca02c"),
+        ("deviated_pct", "DEVIATED", "#1f77b4"),
         ("cut_loss_pct", "CUT-LOSS", "#ff7f0e"),
         ("spoiled_pct", "SPOILED", "#d62728"),
         ("timeout_pct", "TIMEOUT", "#9467bd"),
     ]
-    width = 0.2
+    width = 0.16
     for idx, (col, label, color) in enumerate(outcome_cols):
-        offset = (idx - 1.5) * width
+        offset = (idx - 2.0) * width
         vals = df[col].to_numpy()
         bars = ax2.bar(x + offset, vals, width=width, label=label, color=color, edgecolor="#222222", alpha=0.9)
         for bar, val in zip(bars, vals):

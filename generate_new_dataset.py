@@ -15,8 +15,9 @@ from domain import (
     NOMINAL_HUMIDITY_MIN,
     NOMINAL_TEMP_MAX,
     NOMINAL_TEMP_MIN,
-    compute_decay_rate,
+    PRIMARY_BUYER_QUALITY_THRESHOLD,
     compute_freight_value,
+    select_heuristic_action,
 )
 from train_online.environment import DeliveryEnvironment
 
@@ -42,7 +43,6 @@ def _sample_order_profile(
         daily_cap = max(100.0, transport_v * 8.0)
         deadline_sla = int(np.clip(int(np.ceil(dist_total / daily_cap)) + rng.integers(1, 4), 3, 12))
         quality = _sample_uniform(rng, 94.0, 99.5)
-        disruption_active = int(rng.random() < 0.10)
     elif order_idx <= 1020:
         dist_total = _sample_uniform(rng, 450.0, 1800.0)
         dist_remaining = dist_total
@@ -66,7 +66,6 @@ def _sample_order_profile(
             temp = _sample_uniform(rng, 12.0, 22.0)
             humidity = _sample_uniform(rng, 95.0, 100.0)
             quality = _sample_uniform(rng, 60.0, 85.0)
-        disruption_active = int(rng.random() < 0.12)
     elif order_idx <= 1170:
         dist_total = _sample_uniform(rng, 500.0, 1600.0)
         dist_remaining = dist_total
@@ -76,8 +75,7 @@ def _sample_order_profile(
         days_in_transit = int(rng.integers(1, 5))
         temp = _sample_uniform(rng, 22.0, 38.0)
         humidity = _sample_uniform(rng, 70.0, 95.0)
-        quality = round(float(rng.choice([0.0, rng.uniform(0.0, 25.0)])), 1)
-        disruption_active = int(rng.random() < 0.15)
+        quality = round(float(rng.choice([0.0, rng.uniform(0.0, 22.0)])), 1)
     elif order_idx <= 1270:
         dist_total = _sample_uniform(rng, 800.0, 1600.0)
         dist_remaining = round(float(rng.choice([0.0, rng.uniform(5.0, 80.0)])), 1)
@@ -85,15 +83,13 @@ def _sample_order_profile(
         daily_cap = max(100.0, transport_v * 8.0)
         deadline_sla = int(rng.integers(4, 9))
         days_in_transit = int(np.clip(round(dist_total / daily_cap), 2, deadline_sla + 1))
-        quality = _sample_uniform(rng, 80.0, 98.0) if rng.random() < 0.75 else _sample_uniform(rng, 0.0, 25.0)
-        disruption_active = 0
+        quality = _sample_uniform(rng, 75.0, 98.0) if rng.random() < 0.60 else _sample_uniform(rng, 10.0, 68.0)
     elif order_idx <= 1380:
         dist_total = _sample_uniform(rng, 900.0, 2200.0)
         dist_remaining = dist_total
         transport_v = float(rng.choice(VELOCITY_POOL))
         deadline_sla = int(rng.integers(1, 3)) if rng.random() < 0.60 else int(rng.integers(13, 16))
         quality = _sample_uniform(rng, 92.0, 99.0)
-        disruption_active = int(rng.random() < 0.15)
     else:
         dist_total = _sample_uniform(rng, 1200.0, 2400.0)
         transport_v = float(rng.choice([30.0, 85.0, 90.0]))
@@ -102,7 +98,6 @@ def _sample_order_profile(
         dist_remaining = round(float(max(100.0, dist_total - (days_in_transit * daily_cap * 0.85))), 1)
         deadline_sla = int(days_in_transit + rng.integers(1, 5))
         quality = _sample_uniform(rng, 70.0, 95.0)
-        disruption_active = int(rng.random() < 0.15)
 
     return {
         "order_id": f"ENC_{order_idx:04d}",
@@ -119,47 +114,18 @@ def _sample_order_profile(
         "temperature": temp,
         "humidity": humidity,
         "actual_quality": quality,
-        "disruption_active": disruption_active,
+        "min_quality_threshold": PRIMARY_BUYER_QUALITY_THRESHOLD,
+        "is_deviated": 0,
     }
 
 
 def _select_behavior_action(state: Dict[str, Any], rng: np.random.Generator) -> int:
     """Noisy expert behavioral policy for offline batch transition generation."""
-    dist_remaining = float(state["distance_remaining_km"])
-    if dist_remaining <= 0.0:
-        return 0
-
-    temp = float(state["temperature"])
-    humidity = float(state["humidity"])
-    quality = float(state["actual_quality"])
-    disruption = int(state["disruption_active"])
-    timeoff_sla = float(state["timeoff_sla_days"])
-    transport_v = float(state["transport_avg_velocity"])
-    speed_ratio = transport_v / 50.0
-
-    wait_daily_km = 410.0 * speed_ratio
-    deviate_daily_km = 620.0 * speed_ratio
-    days_wait = int(np.ceil(dist_remaining / wait_daily_km))
-    days_deviate = int(np.ceil(dist_remaining / deviate_daily_km))
-
-    decay = compute_decay_rate(temp, humidity)
-    qual_wait = max(0.0, quality - days_wait * decay)
-    qual_deviate = max(0.0, quality - days_deviate * decay)
-
-    # 1. Cargo is already spoiled or doomed even under express bypass (DEVIATE)
-    if quality < 25.0 or (temp > 18.0 and qual_deviate < 25.0) or (qual_deviate < 20.0 and dist_remaining > 250.0):
+    best_action = select_heuristic_action(state)
+    if best_action == 2:
         return 2 if rng.random() < 0.94 else (1 if rng.random() < 0.5 else 0)
-
-    # 2. Thermal emergency / drift where DEVIATE saves days and preserves viable cargo
-    if (temp > 7.5 or decay >= 6.0) and days_deviate < days_wait and qual_deviate >= 25.0:
-        return 1 if rng.random() < 0.90 else 0
-
-    # 3. Active roadblock or SLA deficit where DEVIATE recovers schedule
-    if disruption == 1:
-        return 1 if rng.random() < 0.85 else 0
-    if timeoff_sla < 0.0 and days_deviate < days_wait:
-        return 1 if rng.random() < 0.80 else 0
-
+    if best_action == 1:
+        return 1 if rng.random() < 0.90 else (0 if rng.random() < 0.7 else 2)
     return 0 if rng.random() < 0.92 else (1 if rng.random() < 0.80 else 2)
 
 
@@ -198,8 +164,8 @@ def generate_dataset(
                 "temperature": state["temperature"],
                 "humidity": state["humidity"],
                 "actual_quality": round(state["actual_quality"], 1),
-                "disruption_active": state["disruption_active"],
                 "estimated_arrival_quality": state["estimated_arrival_quality"],
+                "min_quality_threshold": state["min_quality_threshold"],
                 "is_last_step": is_done,
                 "action": ACTION_NAMES[action],
                 "action_idx": action,

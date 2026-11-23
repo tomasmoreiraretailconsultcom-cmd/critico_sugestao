@@ -8,7 +8,7 @@ This project implements an autonomous cold-chain decision system using **Discret
 Unlike cargo-ownership formulations where agents buy, hold, and sell wholesale merchandise, this project models the decision process from the authentic perspective of a **Commercial Cold-Chain Carrier**:
 1. **The carrier does not own the cargo**: The carrier charges a contract freight tariff strictly based on transport capacity (`qty_boxes`):
    $$\text{freight\_value} = 300.0 + (3.00 \times \text{qty\_boxes})$$
-2. **Every day on the road burns cash ($r_{\text{step}} < 0$)**: Trucks incur continuous physical operating expenses for diesel fuel, active refrigeration compressor load, driver wages, and express highway tolls.
+2. **Every day on the road burns cash ($r_{\text{step}} < 0$)**: Trucks incur continuous physical operating expenses for diesel fuel, active refrigeration compressor load, and driver wages.
 3. **Contract settlement occurs at termination ($r_{\text{terminal}}$)**:
    - On successful delivery at the customer dock, the carrier collects the freight revenue (modulated by cargo freshness) minus late delivery SLA penalties, deducting the final day's operating costs.
    - If cargo arrives spoiled or dock rejection occurs, the carrier forfeits 100% of the freight and incurs disposal/damage liabilities, deducting the final day's operating costs.
@@ -16,7 +16,7 @@ Unlike cargo-ownership formulations where agents buy, hold, and sell wholesale m
 
 ### The 3 Discrete Operational Actions
 * **`0: WAIT / Standard Drive`**: Proceed along the planned route under standard operating protocols.
-* **`1: DEVIATE / Express Bypass`**: Reroute via an express alternate corridor or bypass road bottleneck at increased operational speed and cost.
+* **`1: DEVIATE / Secondary Buyer Diversion`**: Stop the original route and divert cargo to a secondary buyer with a lower quality threshold ($\ge 20\%$) at a discounted freight tariff and one-time rerouting/brokerage fee.
 * **`2: DESTROY / Emergency Scrapping`**: Terminate transit immediately and scrap degraded cargo at a certified bio-waste facility.
 
 ### Dual-Phase RL Architecture
@@ -41,12 +41,12 @@ The observation vector $s_t \in \mathbb{R}^{15}$ provides a standardized continu
 | **6** | `initial_distance_km` | Continuous | $2500.0$ | $500.0 \dots 2500.0\text{ km}$ | Baseline total route distance established at trip origin dispatch. |
 | **7** | `transport_avg_velocity` | Continuous | $100.0$ | $30.0 \dots 90.0\text{ km/h}$ | Assigned transport speed capability (e.g., 40 km/h tractor, 50 km/h reefer, 75 km/h express van). |
 | **8** | `qty_boxes` | Continuous | $1200.0$ | $100 \dots 1200\text{ boxes}$ | Physical cargo volume; directly scales fuel consumption, reefer workload, and freight tariff. |
-| **9** | `freight_value` | Continuous | $5000.0$ | $600.0 \dots 4500.0\text{ €}$ | **Contract Freight Revenue**: $300.0 + (3.00 \times \text{qty\_boxes})$. |
+| **9** | `freight_value` | Continuous | $5000.0$ | $250.0 \dots 3900.0\text{ €}$ | **Contract Freight Revenue**: Primary $300.0 + 3.00 \times \text{qty\_boxes}$; Secondary $100.0 + 1.50 \times \text{qty\_boxes}$. |
 | **10** | `temperature` | Continuous | $40.0$ | $-5.0 \dots 40.0^\circ\text{C}$ | Container internal temperature (optimal: $0.0\text{--}3.5^\circ\text{C}$; drift: $3.5\text{--}7.5^\circ\text{C}$; failure: $>18^\circ\text{C}$). |
 | **11** | `humidity` | Continuous | $100.0$ | $15.0 \dots 100.0\%$ | Relative humidity inside reefer (optimal: $85.0\text{--}92.0\%$). |
-| **12** | `actual_quality` | Continuous | $100.0$ | $0.0 \dots 100.0\%$ | Real-time biological freshness index. Quality $<25\%$ triggers dock rejection. |
-| **13** | `disruption_active` | Binary | $1.0$ | $0\text{ or }1$ | Roadway blockage (landslides, accidents, strikes, or congestion). |
-| **14** | `estimated_arrival_quality` | Continuous | $100.0$ | $0.0 \dots 100.0\%$ | Lookahead projected freshness upon arrival given speed and current decay rates. |
+| **12** | `actual_quality` | Continuous | $100.0$ | $0.0 \dots 100.0\%$ | Real-time biological freshness index. |
+| **13** | `estimated_arrival_quality` | Continuous | $100.0$ | $0.0 \dots 100.0\%$ | Lookahead projected freshness upon arrival given speed and current decay rates. |
+| **14** | `min_quality_threshold` | Continuous | $100.0$ | $20.0\% \text{ or } 70.0\%$ | Active buyer's minimum acceptable quality ($70\%$ primary buyer; $20\%$ secondary buyer on `DEVIATE`). |
 
 ---
 
@@ -86,7 +86,7 @@ $$\text{estimated\_arrival\_quality} = \max\left(0.0,\; \text{actual\_quality} -
 In commercial haulage, trucks do not generate cash while rolling; they consume resources. Every operating day incurs unavoidable cash outlays:
 * Diesel fuel consumption scales with gross vehicle weight (`qty_boxes`).
 * Reefer compressor mechanical work increases under thermal stress and heavy payloads.
-* Express rerouting incurs steep electronic tolls and express driver premiums.
+* Secondary-buyer diversion incurs a one-time rerouting and brokerage fee.
 
 Consequently, **non-terminal rewards are strictly negative** ($r_{\text{step}} < 0$). The financial reward is realized **only upon contract settlement at the destination dock** ($r_{\text{terminal}}$). The agent learns to minimize in-transit operating cash burn while ensuring on-time, high-freshness dock arrivals to capture the positive freight margin.
 
@@ -94,15 +94,14 @@ All rewards are scaled by $\text{REWARD\_SCALE\_DIVISOR} = 500.0$ without artifi
 
 ### 3.1 Step Operating Costs (`done = False`): $r_{\text{step}} < 0$
 * **Action 0 (`WAIT` / Standard Drive)**:
-  * Route clear: $\text{cost} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
-  * Roadblock active (`disruption_active == 1`): $\text{cost} = 30.0\text{ €}$ (engine/reefer idle, 0 km advanced)
-* **Action 1 (`DEVIATE` / Express Bypass)**:
-  * $\text{cost} = 150.0 + 20.0 + (0.06 \times \text{qty\_boxes})\text{ €} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
+  * $\text{cost} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
+* **Action 1 (`DEVIATE` / Secondary Buyer Diversion)**:
+  * One-time rerouting/brokerage fee: $\text{cost} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
 * **Step Reward**:
   $$r_{\text{step}} = -\frac{\text{cost}}{\text{REWARD\_SCALE\_DIVISOR}}$$
 
 ### 3.2 Terminal Settlement & Transition Reward (`done = True`): $r_{\text{terminal}}$
-When the episode terminates, the contract accounts are settled. Crucially, on non-destruction steps ($\text{action} \ne 2$), the final day's direct operating cost ($\text{cost}$) is subtracted from the gross terminal settlement:
+When the episode terminates, the active buyer's contract settles. Crucially, on non-destruction steps ($\text{action} \ne 2$), the final day's direct operating cost / rerouting fee ($\text{cost}$) is subtracted from the gross terminal settlement:
 
 $$r_{\text{terminal}} = \begin{cases}
 \dfrac{\text{settlement} - \text{cost}}{\text{REWARD\_SCALE\_DIVISOR}}, & \text{if } \text{action} \in \{0, 1\} \text{ (WAIT or DEVIATE)} \\[10pt]
@@ -111,15 +110,21 @@ $$r_{\text{terminal}} = \begin{cases}
 
 The contractual settlement amounts are:
 
-1. **Successful Delivery Dock Arrival (`distance_remaining_km <= 0` and `actual_quality >= 25.0`)**:
+1. **Primary Buyer Delivery (`action == 0`, `distance_remaining_km <= 0`, and `actual_quality >= 70.0`)**:
+   $$\text{freight\_primary} = 300.0 + 3.00 \times \text{qty\_boxes}$$
    $$\text{sla\_penalty} = \left( 30.0 + 0.15 \times \text{qty\_boxes} \right) \times \max(0,\; \text{days\_in\_transit} - \text{deadline\_sla\_days})$$
-   $$\text{settlement} = \left[ \text{freight\_value} \times \left( \frac{\text{actual\_quality}}{100.0} \right) \right] - \text{sla\_penalty}$$
+   $$\text{settlement} = \left[ \text{freight\_primary} \times \left( \frac{\text{actual\_quality}}{100.0} \right) \right] - \text{sla\_penalty}$$
 
-2. **Dock Rejection / Spoiled Cargo (`distance_remaining_km <= 0` and `actual_quality < 25.0` or timeout)**:
+2. **Secondary Buyer Diversion (`action == 1` and `actual_quality >= 20.0`)**:
+   Original route stops and a lower-margin secondary-buyer contract settles immediately:
+   $$\text{freight\_secondary} = 100.0 + 1.50 \times \text{qty\_boxes}$$
+   $$\text{settlement} = \text{freight\_secondary} \times \left( 0.70 + 0.30 \times \frac{\text{actual\_quality}}{100.0} \right)$$
+
+3. **Dock Rejection / Spoiled Cargo (`actual_quality < min_quality_threshold` or timeout)**:
    Zero freight collected ($0\text{ €}$) plus disposal liability and shipper damage claim:
    $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
 
-3. **Emergency Scrapping (`action == 2: DESTROY`)**:
+4. **Emergency Scrapping (`action == 2: DESTROY`)**:
    Static per-box disposal fee regardless of current cargo quality:
    $$\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$$
 
@@ -155,7 +160,7 @@ Train policy and Twin-Critic networks purely on batch transitions:
 ```powershell
 py train_offline.py
 ```
-* **Hyperparameters**: Epochs: 30 | Batch Size: 256 | Actor LR: $1\times 10^{-4}$ | Critic LR: $2\times 10^{-4}$ | CQL $\alpha = 1.0$.
+* **Hyperparameters**: Epochs: 45 (10 Critic Warmup) | Batch Size: 64 | Actor LR: $1.5\times 10^{-4}$ | Critic LR: $3\times 10^{-4}$ | CQL $\alpha = 0.15$.
 * Checkpoints: `checkpoints/best_actor.pt`, `checkpoints/best_critic.pt`, `checkpoints/replay_buffer.pt`.
 * Metrics curve plot: `plots/offline_training_curves.png`.
 
@@ -165,9 +170,16 @@ Fine-tune the policy inside the continuous digital twin environment:
 py train_online/start_train_online.py
 ```
 * **Exploration**: Pure Maximum-Entropy policy sampling $a \sim \pi_\theta(\cdot|s)$ governed by auto-tuned temperature $\alpha$. No random ε-greedy perturbations or heuristic crisis overrides.
-* Checkpoints: `checkpoints/online_best_actor.pt`, `checkpoints/online_best_critic.pt`.
+* Checkpoints: `checkpoints/online_best_actor.pt`, `checkpoints/online_best_critic.pt`, `checkpoints/online_replay_buffer.pt`.
 
-### Step 4: Launch Interactive Streamlit Dashboard
+### Step 4: Paired Baseline & RL Evaluation
+Benchmark Fixed (Always `WAIT`), Heuristic (Rule-Based), Offline SAC+CQL, and Online SAC+CQL across 500 paired out-of-sample episodes:
+```powershell
+py evaluate_baselines.py
+```
+* Outputs: `data/baseline_comparison.csv` and `plots/baseline_comparison.png`.
+
+### Step 5: Launch Interactive Streamlit Dashboard
 Launch the Human-in-the-Loop decision support interface:
 ```powershell
 streamlit run app.py

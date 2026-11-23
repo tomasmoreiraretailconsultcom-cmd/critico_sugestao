@@ -2,9 +2,9 @@
 
 ## 1. Overview & Simulation Architecture
 
-The digital twin environment (`DeliveryEnvironment` in `train_online/environment.py`) simulates active refrigerated freight transit step-by-step from the perspective of an autonomous commercial logistics carrier. At each decision epoch $t$, the agent receives the canonical 15-dimensional state vector $s_t \in \mathbb{R}^{15}$ and selects an action $a_t \in \{0, 1, 2\}$. 
+The digital twin environment (`DeliveryEnvironment` in `train_online/environment.py`) simulates active refrigerated freight transit step-by-step from the perspective of an autonomous commercial logistics carrier. At each decision epoch $t$, the agent receives the canonical 15-dimensional state vector $s_t \in \mathbb{R}^{15}$ (including the active buyer's `min_quality_threshold`) and selects an action $a_t \in \{0, 1, 2\}$. 
 
-The environment's `step(action)` method executes the physical, thermal, and roadway transitions, returning:
+The environment's `step(action)` method executes the physical, thermal, and economic transitions, returning:
 
 $$\left(s_{t+1},\; r_{\text{scaled}},\; \text{done},\; \text{info}\right) = \text{env.step}(a_t)$$
 
@@ -18,11 +18,10 @@ $$\left(s_{t+1},\; r_{\text{scaled}},\; \text{done},\; \text{info}\right) = \tex
         ┌────────────────────────────────────────────────────────┐
         │            Environment: env.step(action)               │
         │                                                        │
-        │  1. Spatial Physics (Distance & Transport Velocity)    │
-        │  2. Road Incidents & Disruption Dynamics               │
-        │  3. Cold-Chain Thermodynamics & Freshness Decay        │
-        │  4. Derived Features (SLA Slack & Lookahead Quality)   │
-        │  5. Termination & Carrier Gross Margin Reward Settle   │
+        │  1. Spatial Physics (Velocity × Driving Hours)         │
+        │  2. Cold-Chain Thermodynamics & Freshness Decay        │
+        │  3. Derived Features (SLA Slack & Lookahead Quality)   │
+        │  4. Termination & Buyer-Tier Margin Settlement         │
         └───────────────────────────┬────────────────────────────┘
                                     │ Returns: (s_{t+1}, reward, done, info)
                                     ▼
@@ -43,18 +42,18 @@ The vehicle's nominal daily capacity is:
 $$\text{daily\_capacity} = \max(100.0,\; \text{transport\_avg\_velocity} \times 8\text{ h/day})$$
 
 * **Action 0: `WAIT / Standard Drive`**:
-  * **When road is clear (`disruption_active == 0`)**:
-    * Advance: $\Delta d \sim \text{Uniform}(380.0, 440.0) \times (\text{transport\_avg\_velocity} / 50.0)\text{ km/day}$
-  * **When road is blocked (`disruption_active == 1`)**:
-    * Advance: $\Delta d \sim \text{Uniform}(0.0, 50.0) \times (\text{transport\_avg\_velocity} / 50.0)\text{ km/day}$
+  * Daily driving hours are sampled directly around the 8-hour shift:
+    $$h \sim \text{Uniform}(7.0, 9.0)\text{ h}$$
+  * With $10\%$ daily probability, a partial-day traffic/border/weather delay reduces driving hours by $\delta_h \sim \text{Uniform}(2.0, 5.0)\text{ h}$:
+    $$h_{\text{eff}} = \max(0.0,\; h - \delta_h)$$
   * **Distance Update**:
+    $$\Delta d = \text{transport\_avg\_velocity} \times h_{\text{eff}}$$
     $$\text{distance\_remaining\_km}_{t+1} = \max(0.0,\; \text{distance\_remaining\_km}_t - \Delta d)$$
 
-* **Action 1: `DEVIATE / Express Bypass`**:
-  * The vehicle diverts to an alternate priority highway or express bypass corridor.
-  * Advance: $\Delta d \sim \text{Uniform}(580.0, 660.0) \times (\text{transport\_avg\_velocity} / 50.0)\text{ km/day}$
-  * **Distance Update**:
-    $$\text{distance\_remaining\_km}_{t+1} = \max(0.0,\; \text{distance\_remaining\_km}_t - \Delta d)$$
+* **Action 1: `DEVIATE / Divert to Secondary Buyer`**:
+  * The original route stops immediately, and a new shorter route/contract is generated for a secondary buyer with a much lower quality threshold (`20.0%` vs. `70.0%` for the primary buyer) and a distinct lower-margin freight tariff ($100.0 + 1.50 \times \text{qty\_boxes}$).
+  * New route distance: $d_{\text{new}} \sim \text{Uniform}(150.0, 600.0)\text{ km}$, with a fresh SLA deadline.
+  * The episode settles and terminates immediately under the secondary buyer's contract (allowing `DEVIATE` at most once per episode).
 
 * **Action 2: `DESTROY / Emergency Scrapping`**:
   * Transit is permanently halted; vehicle diverts to nearest waste facility to scrap spoiled cargo.
@@ -63,30 +62,12 @@ $$\text{daily\_capacity} = \max(100.0,\; \text{transport\_avg\_velocity} \times 
 
 ---
 
-### Subsystem B: Roadway Incidents & Disruption Dynamics
-
-* **Action 1: `DEVIATE`**:
-  * **Bypasses the blockage immediately**. Taking the alternate corridor clears the incident for the shipment:
-    $$\text{disruption\_active}_{t+1} = 0$$
-
-* **Action 0: `WAIT`**:
-  * **If currently blocked (`disruption_active == 1`)**:
-    * Road clearing probability: $35\%$ chance police/crews clear the road by the next day ($\text{disruption\_active} \leftarrow 0$).
-    * Stalling probability: $65\%$ chance the incident persists ($\text{disruption\_active}$ remains $1$).
-  * **If currently clear (`disruption_active == 0`)**:
-    * Incident probability: $10\%$ stochastic risk of encountering a new traffic bottleneck or closure ($\text{disruption\_active} \leftarrow 1$).
-
-* **Action 2: `DESTROY`**:
-  * Journey abandoned: $\text{disruption\_active}_{t+1} = 0$.
-
----
-
-### Subsystem C: Cold-Chain Thermodynamics & Spoilage
+### Subsystem B: Cold-Chain Thermodynamics & Spoilage
 
 Temperature and cargo quality follow coupled mechanical, thermal, and hygrometric thermodynamics:
 
 #### 1. Temperature & Humidity Evolution ($T, H$):
-Subsystem C models real-world refrigerated container (*reefer*) thermodynamics with micro-controller setpoints, thermal inertia, and distinct operating modes:
+Subsystem B models real-world refrigerated container (*reefer*) thermodynamics with micro-controller setpoints, thermal inertia, and distinct operating modes:
 
 * **Mode 1: Controlled Nominal Cooling ($95.0\%$ daily probability when not in breakdown)**:
   * Reefer controller maintains cargo in optimal preservation range ($0.0^\circ\text{C} \text{ to } 3.5^\circ\text{C}$) if already nominal, or cools down via thermal inertia without instantaneous clipping to $3.5^\circ\text{C}$:
@@ -126,7 +107,7 @@ $$\text{actual\_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_t - \te
 
 ---
 
-### Subsystem D: Derived SLA Punctuality & Lookahead Features
+### Subsystem C: Derived SLA Punctuality & Lookahead Features
 
 #### 1. Calendar Time:
 $$\text{days\_in\_transit}_{t+1} = \text{days\_in\_transit}_t + 1$$
@@ -139,56 +120,60 @@ $$\text{timeoff\_sla\_days}_{t+1} = (\text{deadline\_sla\_days} - \text{days\_in
 
 #### 3. Lookahead Freshness (`estimated_arrival_quality`):
 Projects expected cargo quality at destination under current thermal/humidity conditions:
-$$\text{estimated\_arrival_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_{t+1} - (\text{days\_needed}_{t+1} \times \text{decay\_rate}(T_{t+1}, H_{t+1}))\right)$$
+$$\text{estimated\_arrival\_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_{t+1} - (\text{days\_needed}_{t+1} \times \text{decay\_rate}(T_{t+1}, H_{t+1}))\right)$$
 
 ---
 
-### Subsystem E: Commercial & Order Invariants
+### Subsystem D: Commercial & Order Parameters
 
-These terms are constant throughout an individual delivery episode:
-* `qty_boxes`: physical cargo load volume.
-* `freight_value`: contract freight revenue tariff $= 300.0 + (3.00 \times \text{qty\_boxes})$.
-* `initial_distance_km`: dispatch origin distance baseline.
-* `deadline_sla_days`: contract agreed delivery deadline.
-* `transport_avg_velocity`: vehicle fleet speed capability.
+These terms remain constant throughout the primary route (and on `DEVIATE`, the contract fields `freight_value`, `initial_distance_km`, and `deadline_sla_days` switch to the secondary buyer's contract upon immediate settlement):
+* `qty_boxes`: physical cargo load volume (invariant throughout the episode).
+* `freight_value`: contract freight revenue tariff — Primary $= 300.0 + (3.00 \times \text{qty\_boxes})$; Secondary $= 100.0 + (1.50 \times \text{qty\_boxes})$.
+* `initial_distance_km`: dispatch origin distance baseline (updated on `DEVIATE`).
+* `deadline_sla_days`: contract agreed delivery deadline (updated on `DEVIATE`).
+* `transport_avg_velocity`: vehicle fleet speed capability (invariant throughout the episode).
 
 ---
 
-### Subsystem F: Episode Termination Conditions (`done`)
+### Subsystem E: Episode Termination Conditions (`done`)
 
 An episode terminates (`done = True`) strictly when any of the following boundary conditions are met:
 1. **Successful / Final Arrival**: $\text{distance\_remaining\_km} \le 0.0$.
-2. **Emergency Cut-Loss**: $\text{action} == 2$ (`DESTROY`).
-3. **Horizon Timeout**: $\text{days\_in\_transit} \ge 15\text{ days}$.
+2. **Secondary Buyer Diversion**: $\text{action} == 1$ (`DEVIATE`) — original route stops and settles under the generated secondary-buyer contract.
+3. **Emergency Cut-Loss**: $\text{action} == 2$ (`DESTROY`).
+4. **Horizon Timeout**: $\text{days\_in\_transit} \ge 15\text{ days}$.
 
 ---
 
-### Subsystem G: Carrier Operating Gross Margin Economic Reward Model ($\mathcal{R}$)
+### Subsystem F: Carrier Operating Gross Margin Economic Reward Model ($\mathcal{R}$)
 
-The reward function enforces the financial dynamics of a commercial cold-chain carrier:
+The reward function enforces the financial dynamics of a commercial cold-chain carrier with distinct buyer-tier tariffs:
 1. **Step Transition (`done = False`)**:
-   Operating cash burn for fuel, reefer power, driver wages, and express corridor tolls:
+   Operating cash burn for fuel, reefer power, and driver wages:
    $$r_{\text{step}} = -\frac{\text{direct\_cost}}{\text{REWARD\_SCALE\_DIVISOR}}$$
    * $\text{Action 0 (WAIT)}$:
-     * Route clear: $\text{direct\_cost} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
-     * Roadblock active: $\text{direct\_cost} = 30.0\text{ €}$
+     * $\text{direct\_cost} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
    * $\text{Action 1 (DEVIATE)}$:
-     * $\text{direct\_cost} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
+     * One-time rerouting/brokerage fee: $\text{direct\_cost} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
    * $\text{Action 2 (DESTROY)}$:
      * Instantaneous termination; direct driving cost is $0.0\text{ €}$.
 
 2. **Terminal Transition (`done = True`): $r_{\text{terminal}}$**:
-   On termination, accounts settle under the transport contract. Crucially, on non-destruction steps ($\text{action} \ne 2$), the final day's direct operating cost ($\text{direct\_cost}$) is subtracted from the gross terminal settlement:
+   On termination, accounts settle under the active buyer's contract. Crucially, on non-destruction steps ($\text{action} \ne 2$), the final day's direct cost / rerouting fee ($\text{direct\_cost}$) is subtracted from the gross terminal settlement:
    $$r_{\text{terminal}} = \begin{cases}
    \dfrac{\text{settlement} - \text{direct\_cost}}{\text{REWARD\_SCALE\_DIVISOR}}, & \text{if } \text{action} \in \{0, 1\} \text{ (WAIT or DEVIATE)} \\[10pt]
    \dfrac{\text{settlement}}{\text{REWARD\_SCALE\_DIVISOR}}, & \text{if } \text{action} = 2 \text{ (DESTROY: scrapping fee covers disposal)}
    \end{cases}$$
 
    The contractual gross settlement amounts are:
-   * **Dock Arrival with Viable Cargo** ($\text{distance\_remaining\_km} \le 0.0$ and $\text{actual\_quality} \ge 25.0\%$):
+   * **Primary Buyer Dock Arrival with Viable Cargo** ($\text{action} = 0$, $\text{distance\_remaining\_km} \le 0.0$, and $\text{actual\_quality} \ge 70.0\%$):
+     $$\text{freight\_primary} = 300.0 + 3.00 \times \text{qty\_boxes}$$
      $$\text{sla\_penalty} = (30.0 + 0.15 \times \text{qty\_boxes}) \times \max(0,\; \text{days\_in\_transit} - \text{deadline\_sla\_days})$$
-     $$\text{settlement} = \left[\text{freight\_value} \times \left(\frac{\text{actual\_quality}}{100.0}\right)\right] - \text{sla\_penalty}$$
-   * **Dock Rejection / Spoiled Cargo** ($\text{actual\_quality} < 25.0\%$ or horizon timeout):
+     $$\text{settlement} = \left[\text{freight\_primary} \times \left(\frac{\text{actual\_quality}}{100.0}\right)\right] - \text{sla\_penalty}$$
+   * **Secondary Buyer Diversion with Viable Cargo** ($\text{action} = 1$ and $\text{actual\_quality} \ge 20.0\%$):
+     $$\text{freight\_secondary} = 100.0 + 1.50 \times \text{qty\_boxes}$$
+     $$\text{settlement} = \text{freight\_secondary} \times \left(0.70 + 0.30 \times \frac{\text{actual\_quality}}{100.0}\right)$$
+   * **Dock Rejection / Spoiled Cargo** ($\text{actual\_quality} < \text{min\_quality\_threshold}$ or horizon timeout):
      $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
    * **Emergency Scrapping (`DESTROY`)**:
      * Static per-box disposal fee regardless of current cargo quality: $\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$
@@ -197,15 +182,14 @@ The reward function enforces the financial dynamics of a commercial cold-chain c
 
 ## 3. Action Modulation Matrix
 
-| State Feature | `0: WAIT / Standard Drive` | `1: DEVIATE / Express Bypass` | `2: DESTROY / Scrapping` |
+| State Feature | `0: WAIT / Standard Drive` | `1: DEVIATE / Secondary Buyer` | `2: DESTROY / Scrapping` |
 |:---|:---:|:---:|:---:|
-| `distance_remaining_km` | Decreases by $\approx 410\text{ km} \times (\text{vel}/50)$ (or $0 \dots 50$ if blocked) | **Decreases by $\approx 620\text{ km} \times (\text{vel}/50)$** | Vehicle halted at current km |
-| `transport_avg_velocity` | Constant per order | Constant per order | Constant per order |
-| `disruption_active` | Persists ($65\%$) or clears naturally ($35\%$) | **Immediately Cleared ($0$)** | Cleared ($0$) |
+| `distance_remaining_km` | Decreases by $\text{vel} \times h_{\text{eff}}$ ($h \sim U(7,9)$, $10\%$ chance of $2\text{--}5\text{h}$ delay) | **Route stops; new route sampled ($150 \dots 600\text{ km}$)** | Vehicle halted at current km |
+| `min_quality_threshold` | Primary buyer ($70.0\%$) | **Secondary buyer ($20.0\%$)** | Terminal |
+| `freight_value` | Primary tariff ($300 + 3.00 \times \text{boxes}$) | **Secondary tariff ($100 + 1.50 \times \text{boxes}$)** | Terminal |
 | `temperature` | Real reefer compressor ($1.0\%$ failure risk) | Real reefer compressor ($1.0\%$ failure risk) | Terminal |
 | `actual_quality` | Biological decay based on $T, H$ | Biological decay based on $T, H$ | **Immediately $0.0$** |
-| `timeoff_sla_days` | Drops if blocked; advances if clear | **Preserved / Recovered** | Terminal |
-| `is_last_step` (`done`) | `True` if arrived or timed out | `True` if arrived or timed out | **Immediately `True`** |
+| `is_last_step` (`done`) | `True` if arrived or timed out | **Immediately `True`** | **Immediately `True`** |
 
 ---
 
@@ -215,66 +199,49 @@ The reward function enforces the financial dynamics of a commercial cold-chain c
 def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
     if self.is_done:
         return extract_state_vector(self.current_state), 0.0, True, {
-            "raw_reward": 0.0,
-            "state": self.current_state,
-            "state_dict": self.current_state,
-            "status": "already_done",
+            "raw_reward": 0.0, "state_dict": self.current_state, "status": "already_done"
         }
 
     s = self.current_state
     action_idx = int(action)
     transport_v = float(s["transport_avg_velocity"])
-    speed_ratio = transport_v / 50.0
-
-    # 1. Action-dependent spatial and road updates
-    if action_idx == 1:  # DEVIATE
-        advance_km = float(self.rng.uniform(580.0, 660.0)) * speed_ratio
-        disruption = 0
-    elif action_idx == 2:  # DESTROY
-        advance_km = 0.0
-        disruption = 0
-    else:  # WAIT
-        if s["disruption_active"] == 1:
-            advance_km = float(self.rng.uniform(0.0, 50.0)) * speed_ratio
-            disruption = 0 if self.rng.random() < 0.35 else 1
-        else:
-            advance_km = float(self.rng.uniform(380.0, 440.0)) * speed_ratio
-            disruption = 1 if self.rng.random() < 0.10 else 0
-
-    # 2. Distance and time updates
-    dist_left = max(0.0, s["distance_remaining_km"] - advance_km) if action_idx != 2 else float(s["distance_remaining_km"])
     days_in_transit = s["days_in_transit"] + 1
 
-    # 3. Realistic thermal and quality physics (decay from current exposed T, H; persistent faults)
     decay = compute_decay_rate(float(s["temperature"]), float(s["humidity"]))
     quality = max(0.0, float(s["actual_quality"]) - decay) if action_idx != 2 else 0.0
     temp, humidity = self._step_thermal_physics(float(s["temperature"]), float(s["humidity"]))
 
-    # 4. Construct Next State
-    next_s = dict(s)
-    next_s.update({
+    if action_idx == 1:
+        route_updates = self._generate_secondary_buyer_route(s, days_in_transit, transport_v)
+        self.is_done = True
+    else:
+        if action_idx == 2:
+            dist_left = float(s["distance_remaining_km"])
+        else:
+            driving_hours = float(self.rng.uniform(7.0, 9.0))
+            if self.rng.random() < 0.10:
+                driving_hours = max(0.0, driving_hours - float(self.rng.uniform(2.0, 5.0)))
+            dist_left = max(0.0, float(s["distance_remaining_km"]) - transport_v * driving_hours)
+
+        route_updates = {"distance_remaining_km": round(dist_left, 1)}
+        self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
+
+    self.current_state = {
+        **s,
+        **route_updates,
         "action_idx": action_idx,
+        "step_day": int(s.get("step_day", 1)) + 1,
         "days_in_transit": days_in_transit,
         "day": (s["day"] % 30) + 1,
-        "distance_remaining_km": round(dist_left, 1),
         "transport_avg_velocity": transport_v,
-        "temperature": round(temp, 1),
-        "humidity": round(humidity, 1),
+        "temperature": temp,
+        "humidity": humidity,
         "actual_quality": round(quality, 1),
-        "disruption_active": disruption,
-    })
-    self.current_state = next_s
+    }
     self._update_derived_features()
-
-    # 5. Termination & Carrier Gross Margin Reward
-    self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
     raw_reward, scaled_reward = compute_reward(s, action_idx, self.current_state, done=self.is_done)
-
-    next_state_vec = extract_state_vector(self.current_state)
-    return next_state_vec, scaled_reward, self.is_done, {
-        "raw_reward": raw_reward,
-        "state": self.current_state,
-        "state_dict": self.current_state,
+    return extract_state_vector(self.current_state), scaled_reward, self.is_done, {
+        "raw_reward": raw_reward, "state_dict": self.current_state
     }
 ```
 

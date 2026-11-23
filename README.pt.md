@@ -8,7 +8,7 @@ Este projeto implementa um sistema de decisão autónomo para logística de cade
 Ao contrário de formulações baseadas em posse da carga (onde o agente compra e vende mercadoria no atacado), este modelo adota a perspetiva autêntica de uma **Empresa Transportadora Comercial**:
 1. **A transportadora não é dona da carga**: A transportadora cobra uma tarifa de frete contratual estritamente proporcional à capacidade utilizada (`qty_boxes`):
    $$\text{freight\_value} = 300.0 + (3.00 \times \text{qty\_boxes})$$
-2. **Cada dia na estrada queima capital de giro ($r_{\text{step}} < 0$)**: Camiões geram despesas operacionais contínuas de gasóleo, carga no compressor de refrigeração, motorista e portagens em corredores expressos.
+2. **Cada dia na estrada queima capital de giro ($r_{\text{step}} < 0$)**: Camiões geram despesas operacionais contínuas de gasóleo, carga no compressor de refrigeração e custos de motorista.
 3. **Liquidação contratual na terminação ($r_{\text{terminal}}$)**:
    - Na entrega bem-sucedida no cais do cliente, a transportadora recebe a receita de frete (ponderada pela frescura) deduzida de penalizações por atraso (SLA), subtraindo os custos operacionais de condução do último dia.
    - Em caso de rejeição no cais por carga estragada, perde 100% do frete e responde por danos e taxas de descarte, subtraindo os custos operacionais de condução do último dia.
@@ -16,7 +16,7 @@ Ao contrário de formulações baseadas em posse da carga (onde o agente compra 
 
 ### As 3 Ações Operacionais Discretas
 * **`0: ESPERAR / Condução Padrão`**: Avançar pela rota planeada sob protocolos operacionais normais.
-* **`1: DESVIAR / Corredor Expresso`**: Desviar por itinerário expresso ou contornar bloqueio viário a maior velocidade e custo.
+* **`1: DESVIAR / Desvio para Comprador Secundário`**: Parar a rota original e redirecionar a carga para um comprador secundário com limiar mínimo de qualidade reduzido ($\ge 20\%$), tarifa de frete com desconto e taxa única de redirecionamento/intermediação.
 * **`2: DESTRUIR / Abate de Emergência`**: Terminar o trânsito de imediato e enviar a carga para incineração biológica/reciclagem.
 
 ### Arquitetura de Aprendizagem por Reforço em Duas Fases
@@ -41,12 +41,12 @@ O vetor de observação $s_t \in \mathbb{R}^{15}$ padroniza as variáveis de dec
 | **6** | `initial_distance_km` | Contínuo | $2500.0$ | $500.0 \dots 2500.0\text{ km}$ | Distância total inicial da rota fixada na partida. |
 | **7** | `transport_avg_velocity` | Contínuo | $100.0$ | $30.0 \dots 90.0\text{ km/h}$ | Capacidade de velocidade do veículo atribuído (trator pesado, reefer padrão, van expressa). |
 | **8** | `qty_boxes` | Contínuo | $1200.0$ | $100 \dots 1200\text{ caixas}$ | Volume da carga; escala o consumo de combustível, esforço de refrigeração e valor de frete. |
-| **9** | `freight_value` | Contínuo | $5000.0$ | $600.0 \dots 4500.0\text{ €}$ | **Receita de Frete Contratual**: $300.0 + (3.00 \times \text{qty\_boxes})$. |
+| **9** | `freight_value` | Contínuo | $5000.0$ | $250.0 \dots 3900.0\text{ €}$ | **Receita de Frete Contratual**: Primário $300.0 + 3.00 \times \text{qty\_boxes}$; Secundário $100.0 + 1.50 \times \text{qty\_boxes}$. |
 | **10** | `temperature` | Contínuo | $40.0$ | $-5.0 \dots 40.0^\circ\text{C}$ | Temperatura interior do contentor refrigerado (ótima: $0.0\text{--}3.5^\circ\text{C}$; deriva: $3.5\text{--}7.5^\circ\text{C}$; avaria: $>18^\circ\text{C}$). |
 | **11** | `humidity` | Contínuo | $100.0$ | $15.0 \dots 100.0\%$ | Humidade relativa interior do contentor (ótima: $85.0\text{--}92.0\%$). |
-| **12** | `actual_quality` | Contínuo | $100.0$ | $0.0 \dots 100.0\%$ | Índice em tempo real de qualidade/frescura da carga (rejeição se $<25\%$). |
-| **13** | `disruption_active` | Binário | $1.0$ | $0\text{ ou }1$ | Indicador de corte de estrada ou bloqueio viário ativo. |
-| **14** | `estimated_arrival_quality` | Contínuo | $100.0$ | $0.0 \dots 100.0\%$ | Projeção lookahead de qualidade à chegada ao destino. |
+| **12** | `actual_quality` | Contínuo | $100.0$ | $0.0 \dots 100.0\%$ | Índice em tempo real de qualidade/frescura da carga. |
+| **13** | `estimated_arrival_quality` | Contínuo | $100.0$ | $0.0 \dots 100.0\%$ | Projeção lookahead de qualidade à chegada ao destino. |
+| **14** | `min_quality_threshold` | Contínuo | $100.0$ | $20.0\% \text{ ou } 70.0\%$ | Limiar mínimo de qualidade aceite pelo comprador ativo ($70\%$ primário; $20\%$ secundário em `DEVIATE`). |
 
 ---
 
@@ -56,7 +56,7 @@ O vetor de observação $s_t \in \mathbb{R}^{15}$ padroniza as variáveis de dec
 Na logística rodoviária, o camião em movimento apenas consome recursos:
 * Consumo de combustível escala com o peso bruto (`qty_boxes`).
 * O compressor reefer gasta energia para manter a temperatura e humidade.
-* Desvios em corredores prioritários incorrem em taxas de portagem e custos adicionais de condutor.
+* O desvio para comprador secundário incorre numa taxa única de redirecionamento e intermediação.
 
 Logo, **as recompensas de passos intermédios são estritamente negativas** ($r_{\text{step}} < 0$). O retorno financeiro positivo ocorre exclusivamente na **liquidação contratual de entrega** ($r_{\text{terminal}}$). O agente aprende a minimizar o custo operacional da viagem garantindo chegada pontual e mercadoria fresca para capturar a margem de frete.
 
@@ -64,15 +64,14 @@ Todas as recompensas são divididas por $\text{REWARD\_SCALE\_DIVISOR} = 500.0$ 
 
 ### 3.1 Custo Operacional Diário (`done = False`): $r_{\text{step}} < 0$
 * **Ação 0 (`WAIT` / Condução Padrão)**:
-  * Rota desimpedida: $\text{custo} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
-  * Bloqueio ativo (`disruption_active == 1`): $\text{custo} = 30.0\text{ €}$ (motor/reefer a trabalhar ao ralenti, 0 km percorridos)
-* **Ação 1 (`DEVIATE` / Corredor Expresso)**:
-  * $\text{custo} = 150.0 + 20.0 + (0.06 \times \text{qty\_boxes})\text{ €} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
+  * $\text{custo} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
+* **Ação 1 (`DEVIATE` / Desvio para Comprador Secundário)**:
+  * Taxa única de redirecionamento/intermediação: $\text{custo} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
 * **Recompensa do Passo**:
   $$r_{\text{step}} = -\frac{\text{custo}}{\text{REWARD\_SCALE\_DIVISOR}}$$
 
 ### 3.2 Liquidação Terminal & Recompensa de Transição (`done = True`): $r_{\text{terminal}}$
-Ao terminar a viagem, liquida-se o contrato. Crucialmente, em passos sem destruição de carga ($\text{action} \ne 2$), o custo operacional direto do último dia ($\text{custo}$) é deduzido da liquidação bruta terminal:
+Ao terminar a viagem, liquida-se o contrato ativo. Crucialmente, em passos sem destruição de carga ($\text{action} \ne 2$), o custo operacional direto / taxa de redirecionamento ($\text{custo}$) é deduzido da liquidação bruta terminal:
 
 $$r_{\text{terminal}} = \begin{cases}
 \dfrac{\text{settlement} - \text{custo}}{\text{REWARD\_SCALE\_DIVISOR}}, & \text{se } \text{action} \in \{0, 1\} \text{ (ESPERAR ou DESVIAR)} \\[10pt]
@@ -81,15 +80,21 @@ $$r_{\text{terminal}} = \begin{cases}
 
 Os valores contratuais de liquidação bruta ($\text{settlement}$) são:
 
-1. **Chegada Bem-Sucedida ao Cais (`distance_remaining_km <= 0` e `actual_quality >= 25.0`)**:
+1. **Entrega ao Comprador Primário (`action == 0`, `distance_remaining_km <= 0` e `actual_quality >= 70.0`)**:
+   $$\text{freight\_primary} = 300.0 + 3.00 \times \text{qty\_boxes}$$
    $$\text{sla\_penalty} = \left( 30.0 + 0.15 \times \text{qty\_boxes} \right) \times \max(0,\; \text{days\_in\_transit} - \text{deadline\_sla\_days})$$
-   $$\text{settlement} = \left[ \text{freight\_value} \times \left( \frac{\text{actual\_quality}}{100.0} \right) \right] - \text{sla\_penalty}$$
+   $$\text{settlement} = \left[ \text{freight\_primary} \times \left( \frac{\text{actual\_quality}}{100.0} \right) \right] - \text{sla\_penalty}$$
 
-2. **Rejeição no Cais / Carga Estragada (`distance_remaining_km <= 0` e `actual_quality < 25.0` ou limite de dias)**:
+2. **Desvio para Comprador Secundário (`action == 1` e `actual_quality >= 20.0`)**:
+   A rota original para e liquida de imediato sob o contrato de margem reduzida do comprador secundário:
+   $$\text{freight\_secondary} = 100.0 + 1.50 \times \text{qty\_boxes}$$
+   $$\text{settlement} = \text{freight\_secondary} \times \left( 0.70 + 0.30 \times \frac{\text{actual\_quality}}{100.0} \right)$$
+
+3. **Rejeição no Cais / Carga Estragada (`actual_quality < min_quality_threshold` ou limite de dias)**:
    Perda total de receita ($0\text{ €}$) mais responsabilidade por recolha/descarte:
    $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
 
-3. **Abate de Emergência (`action == 2: DESTROY`)**:
+4. **Abate de Emergência (`action == 2: DESTROY`)**:
    Taxa estática de descarte por caixa, independente da qualidade atual:
    $$\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$$
 
@@ -131,7 +136,13 @@ py train_online/start_train_online.py
 ```
 * Exploração estocástica pura orientada pela entropia da política SAC ($a \sim \pi_\theta(\cdot|s)$).
 
-### Passo 4: Painel Streamlit Interativo
+### Passo 4: Avaliação Emparelhada de Baselines & RL
+```powershell
+py evaluate_baselines.py
+```
+* Resultados: `data/baseline_comparison.csv` e `plots/baseline_comparison.png`.
+
+### Passo 5: Painel Streamlit Interativo
 ```powershell
 streamlit run app.py
 ```

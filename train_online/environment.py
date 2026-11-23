@@ -15,12 +15,17 @@ from domain import (
     NOMINAL_TEMP_MAX,
     NOMINAL_TEMP_MIN,
     NOMINAL_TEMP_SETPOINT,
+    PRIMARY_BUYER_QUALITY_THRESHOLD,
     REEFER_BREAKDOWN_PROB,
+    SECONDARY_BUYER_QUALITY_THRESHOLD,
+    SECONDARY_ROUTE_DIST_MAX_KM,
+    SECONDARY_ROUTE_DIST_MIN_KM,
     THERMAL_DRIFT_PROB,
     compute_decay_rate,
     compute_derived_features,
     compute_freight_value,
     compute_reward,
+    compute_secondary_freight_value,
     extract_state_vector,
 )
 
@@ -85,7 +90,8 @@ class DeliveryEnvironment:
                 base.get("humidity", self._sample_uniform(NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX))
             ),
             "actual_quality": float(base.get("actual_quality", self._sample_uniform(94.0, 99.5))),
-            "disruption_active": int(base.get("disruption_active", int(self.rng.random() < 0.10))),
+            "min_quality_threshold": float(base.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD)),
+            "is_deviated": int(base.get("is_deviated", 0)),
         }
 
         self._update_derived_features()
@@ -121,7 +127,7 @@ class DeliveryEnvironment:
                 humidity = float(self.rng.choice([self.rng.uniform(15.0, 50.0), self.rng.uniform(94.0, 100.0)]))
             elif case == "dead_cargo":
                 dist, sla = self._sample_uniform(400.0, 1500.0), int(self.rng.integers(3, 8))
-                temp, humidity, quality = self._sample_uniform(22.0, 36.0), self._sample_uniform(80.0, 98.0), self._sample_uniform(0.0, 25.0)
+                temp, humidity, quality = self._sample_uniform(22.0, 36.0), self._sample_uniform(80.0, 98.0), self._sample_uniform(0.0, 22.0)
             elif case == "sla_distress":
                 dist, sla, quality = self._sample_uniform(1400.0, 2200.0), int(self.rng.integers(1, 3)), self._sample_uniform(85.0, 98.0)
             else:
@@ -137,7 +143,8 @@ class DeliveryEnvironment:
             "temperature": round(temp, 1),
             "humidity": round(humidity, 1),
             "actual_quality": round(quality, 1),
-            "disruption_active": int(self.rng.random() < 0.12),
+            "min_quality_threshold": PRIMARY_BUYER_QUALITY_THRESHOLD,
+            "is_deviated": 0,
         }
 
     def _step_thermal_physics(self, prev_temp: float, prev_humidity: float) -> Tuple[float, float]:
@@ -170,51 +177,74 @@ class DeliveryEnvironment:
         humidity = float(np.clip(prev_humidity * 0.7 + NOMINAL_HUMIDITY_SETPOINT * 0.3 + self.rng.normal(0.0, 0.7), h_lo, h_hi))
         return round(temp, 1), round(humidity, 1)
 
+    def _generate_secondary_buyer_route(
+        self, state: Dict[str, Any], days_in_transit: int, transport_v: float
+    ) -> Dict[str, Any]:
+        """Stops the original route and generates a new secondary-buyer contract & route."""
+        new_dist = self._sample_uniform(SECONDARY_ROUTE_DIST_MIN_KM, SECONDARY_ROUTE_DIST_MAX_KM)
+        daily_cap = max(100.0, transport_v * 8.0)
+        days_needed = int(np.ceil(new_dist / daily_cap))
+        new_sla = int(
+            np.clip(
+                days_in_transit + days_needed + int(self.rng.integers(1, 3)),
+                days_in_transit + 1,
+                self.max_transit_days,
+            )
+        )
+        return {
+            "initial_distance_km": new_dist,
+            "distance_remaining_km": new_dist,
+            "deadline_sla_days": new_sla,
+            "freight_value": compute_secondary_freight_value(state["qty_boxes"]),
+            "min_quality_threshold": SECONDARY_BUYER_QUALITY_THRESHOLD,
+            "is_deviated": 1,
+        }
+
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
         """Executes one daily transition for action in {0: WAIT, 1: DEVIATE, 2: DESTROY}."""
         if self.is_done:
             return extract_state_vector(self.current_state), 0.0, True, {
-                "raw_reward": 0.0, "state": self.current_state, "state_dict": self.current_state, "status": "already_done"
+                "raw_reward": 0.0, "state_dict": self.current_state, "status": "already_done"
             }
 
         s = self.current_state
         action_idx = int(action)
         transport_v = float(s["transport_avg_velocity"])
-        speed_ratio = transport_v / 50.0
-
-        if action_idx == 1:
-            advance_km, disruption = float(self.rng.uniform(580.0, 660.0)) * speed_ratio, 0
-        elif action_idx == 2:
-            advance_km, disruption = 0.0, 0
-        elif s["disruption_active"] == 1:
-            advance_km = float(self.rng.uniform(0.0, 50.0)) * speed_ratio
-            disruption = int(self.rng.random() >= 0.35)
-        else:
-            advance_km = float(self.rng.uniform(380.0, 440.0)) * speed_ratio
-            disruption = int(self.rng.random() < 0.10)
-
-        dist_left = max(0.0, s["distance_remaining_km"] - advance_km) if action_idx != 2 else float(s["distance_remaining_km"])
         days_in_transit = s["days_in_transit"] + 1
+
         decay = compute_decay_rate(float(s["temperature"]), float(s["humidity"]))
         quality = max(0.0, float(s["actual_quality"]) - decay) if action_idx != 2 else 0.0
         temp, humidity = self._step_thermal_physics(float(s["temperature"]), float(s["humidity"]))
 
+        if action_idx == 1:
+            route_updates = self._generate_secondary_buyer_route(s, days_in_transit, transport_v)
+            self.is_done = True
+        else:
+            if action_idx == 2:
+                dist_left = float(s["distance_remaining_km"])
+            else:
+                driving_hours = float(self.rng.uniform(7.0, 9.0))
+                if self.rng.random() < 0.10:
+                    driving_hours = max(0.0, driving_hours - float(self.rng.uniform(2.0, 5.0)))
+                dist_left = max(0.0, float(s["distance_remaining_km"]) - transport_v * driving_hours)
+
+            route_updates = {"distance_remaining_km": round(dist_left, 1)}
+            self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
+
         self.current_state = {
             **s,
+            **route_updates,
             "action_idx": action_idx,
             "step_day": int(s.get("step_day", 1)) + 1,
             "days_in_transit": days_in_transit,
             "day": (s["day"] % 30) + 1,
-            "distance_remaining_km": round(dist_left, 1),
             "transport_avg_velocity": transport_v,
             "temperature": temp,
             "humidity": humidity,
             "actual_quality": round(quality, 1),
-            "disruption_active": disruption,
         }
         self._update_derived_features()
 
-        self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
         raw_reward, scaled_reward = compute_reward(s, action_idx, self.current_state, done=self.is_done)
 
         self.history.append({
@@ -227,7 +257,7 @@ class DeliveryEnvironment:
         })
 
         return extract_state_vector(self.current_state), scaled_reward, self.is_done, {
-            "raw_reward": raw_reward, "state": self.current_state, "state_dict": self.current_state
+            "raw_reward": raw_reward, "state_dict": self.current_state
         }
 
     def _update_derived_features(self) -> None:

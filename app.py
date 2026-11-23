@@ -18,9 +18,13 @@ from domain import (
     BEST_CRITIC_FILENAME,
     CHECKPOINT_DIR,
     NUM_ACTIONS,
+    PRIMARY_BUYER_QUALITY_THRESHOLD,
+    REPLAY_BUFFER_FILENAME,
+    SECONDARY_BUYER_QUALITY_THRESHOLD,
     STATE_DIM,
     compute_derived_features,
     compute_freight_value,
+    compute_secondary_freight_value,
     extract_state_vector,
 )
 from train_online.environment import DeliveryEnvironment
@@ -127,9 +131,20 @@ button[kind="primary"]:hover {
 def load_agent() -> OnlineRLAgent:
     online_actor = f"online_{BEST_ACTOR_FILENAME}"
     online_critic = f"online_{BEST_CRITIC_FILENAME}"
+    online_buffer = f"online_{REPLAY_BUFFER_FILENAME}"
     actor_file = online_actor if os.path.exists(os.path.join(CHECKPOINT_DIR, online_actor)) else BEST_ACTOR_FILENAME
     critic_file = online_critic if os.path.exists(os.path.join(CHECKPOINT_DIR, online_critic)) else BEST_CRITIC_FILENAME
-    return OnlineRLAgent(actor_filename=actor_file, critic_filename=critic_file)
+    buffer_file = online_buffer if os.path.exists(os.path.join(CHECKPOINT_DIR, online_buffer)) else REPLAY_BUFFER_FILENAME
+    return OnlineRLAgent(
+        actor_filename=actor_file,
+        critic_filename=critic_file,
+        buffer_filename=buffer_file,
+        cql_alpha=0.10,
+        learning_rate_actor=3e-5,
+        learning_rate_critic=1e-4,
+        learning_rate_alpha=1e-4,
+        target_entropy_ratio=0.25,
+    )
 
 
 agent = load_agent()
@@ -146,7 +161,8 @@ DEFAULT_STATE: Dict[str, Any] = {
     "temperature": 1.8,
     "humidity": 88.5,
     "actual_quality": 96.0,
-    "disruption_active": 0,
+    "min_quality_threshold": PRIMARY_BUYER_QUALITY_THRESHOLD,
+    "is_deviated": 0,
     "month": 6,
     "day": 15,
     "is_done": False,
@@ -167,7 +183,8 @@ STATE_TYPES: Dict[str, Callable[[Any], Any]] = {
     "temperature": float,
     "humidity": float,
     "actual_quality": float,
-    "disruption_active": int,
+    "min_quality_threshold": float,
+    "is_deviated": int,
     "month": int,
     "day": int,
 }
@@ -190,19 +207,16 @@ def _sync_session_to_env(env: DeliveryEnvironment) -> None:
 
 def _detect_events(state_before: Dict[str, Any], state_after: Dict[str, Any], action_idx: int) -> str:
     events: List[str] = []
-    d_before, d_after = int(state_before["disruption_active"]), int(state_after["disruption_active"])
-    if d_before == 0 and d_after == 1:
-        events.append("🚨 Bottleneck Encountered")
-    elif d_before == 1 and d_after == 0:
-        events.append("✅ Road Cleared")
-
     t_before, t_after = float(state_before["temperature"]), float(state_after["temperature"])
     if (t_after != t_before and t_after >= 20.0) or (t_after > 18.0 >= t_before):
         events.append("🚨 Reefer Breakdown (Temp Spike)")
     elif t_after > 3.5 >= t_before:
         events.append("⚠️ Thermal Drift / Cooling Alert")
 
-    if float(state_after["distance_remaining_km"]) <= 0.0 and action_idx != 2:
+    if action_idx == 1:
+        new_thresh = float(state_after.get("min_quality_threshold", SECONDARY_BUYER_QUALITY_THRESHOLD))
+        events.append(f"🔀 Diverted & Settled with Secondary Buyer (Min Qual ≥ {new_thresh:.0f}%)")
+    elif float(state_after["distance_remaining_km"]) <= 0.0 and action_idx != 2:
         events.append("🏁 Dock Arrival")
     elif action_idx == 2:
         events.append("🛑 Scrapped")
@@ -268,14 +282,15 @@ def advance_one_step() -> None:
 
     dist_before = float(state_before["distance_remaining_km"])
     dist_after = float(state_after["distance_remaining_km"])
-    km_covered = max(0.0, dist_before - dist_after)
+    km_covered = 0.0 if action_idx in (1, 2) else max(0.0, dist_before - dist_after)
 
     st.session_state["history"].append({
         "Day": step_day,
         "Action Taken": ACTION_NAMES.get(action_idx, "UNKNOWN"),
-        "Km Advanced": f"+{km_covered:.0f} km",
-        "Distance Left": f"{dist_after:.0f} km",
+        "Km Advanced": "Diverted (Settled)" if action_idx == 1 else f"+{km_covered:.0f} km",
+        "Distance Left": "0 km (Settled)" if action_idx == 1 else f"{dist_after:.0f} km",
         "Quality": f"{float(state_after['actual_quality']):.1f}%",
+        "Buyer Min Qual": f"{float(state_after.get('min_quality_threshold', PRIMARY_BUYER_QUALITY_THRESHOLD)):.0f}%",
         "Economic Impact": f"{raw_reward:+.2f} EUR",
         "Events": _detect_events(state_before, state_after, action_idx),
     })
@@ -309,6 +324,11 @@ with st.sidebar:
         help="Actions with probability < ε are pruned from supervisor suggestions.",
     )
     disqualification_prob = disqualification_pct / 100.0
+
+    st.markdown("---")
+    st.markdown("### 🏷️ Buyer Quality Thresholds")
+    st.caption(f"**Primary Buyer (WAIT):** ≥ {PRIMARY_BUYER_QUALITY_THRESHOLD:.0f}%")
+    st.caption(f"**Secondary Buyer (DEVIATE):** ≥ {SECONDARY_BUYER_QUALITY_THRESHOLD:.0f}%")
 
     st.markdown("---")
     st.markdown("### 🧠 SAC + CQL Neural Engine")
@@ -356,7 +376,7 @@ with col_state:
         quality_val = st.slider(
             "Cargo Quality (%)",
             min_value=0.0, max_value=100.0, step=0.5, key="actual_quality",
-            help="Quality < 25% triggers total dock rejection penalty if delivered.",
+            help=f"Primary buyer requires ≥ {PRIMARY_BUYER_QUALITY_THRESHOLD:.0f}%; secondary buyer (DEVIATE) accepts ≥ {SECONDARY_BUYER_QUALITY_THRESHOLD:.0f}%.",
         )
     with q_c2:
         temp_val = st.slider(
@@ -389,24 +409,21 @@ with col_state:
             help="Normalized by 1200.0 boxes. Training covers 100-1200 boxes.",
         )
 
-    freight_value_val = compute_freight_value(qty_boxes_val)
+    is_deviated_val = int(st.session_state.get("is_deviated", 0))
+    freight_value_val = (
+        compute_secondary_freight_value(qty_boxes_val)
+        if is_deviated_val
+        else compute_freight_value(qty_boxes_val)
+    )
     st.session_state["freight_value"] = freight_value_val
+    min_quality_thresh_val = float(st.session_state.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD))
 
-    st.markdown("#### 🚨 Road Logistics, Transport Capability & Bottlenecks")
-    d_c1, d_c2 = st.columns(2)
-    with d_c1:
-        transport_v_val = st.slider(
-            "Transport Avg Velocity (km/h)",
-            min_value=30.0, max_value=90.0, step=5.0, key="transport_avg_velocity",
-            help="Assigned vehicle speed capability (e.g. 40 Heavy Truck, 50 Standard Reefer, 65 Express Van).",
-        )
-    with d_c2:
-        disruption_active = st.selectbox(
-            "Road Corridor Disruption?",
-            options=[0, 1],
-            key="disruption_active",
-            format_func=lambda x: "🚨 Road Disrupted / Blocked" if x == 1 else "🟢 Road Clear (Normal Flow)",
-        )
+    st.markdown("#### 🚛 Transport Capability")
+    transport_v_val = st.slider(
+        "Transport Avg Velocity (km/h)",
+        min_value=30.0, max_value=90.0, step=5.0, key="transport_avg_velocity",
+        help="Assigned vehicle speed capability (e.g. 40 Heavy Truck, 50 Standard Reefer, 65 Express Van).",
+    )
 
     daily_range_km = max(100.0, float(transport_v_val) * 8.0)
     sla_slack_days, lookahead_quality = compute_derived_features(
@@ -424,7 +441,7 @@ with col_state:
         st.metric(
             "Contract Freight Value",
             f"{freight_value_val:,.2f} €",
-            help="Contract Tariff: 300.00 € + (3.00 € × Quantity of Boxes)",
+            help="Primary: 300 € + 3.00 €/box | Secondary (DEVIATE): 100 € + 1.50 €/box.",
         )
 
     st.markdown("---")
@@ -453,8 +470,8 @@ current_state_dict = {
     "temperature": float(temp_val),
     "humidity": float(humidity_val),
     "actual_quality": float(quality_val),
-    "disruption_active": float(disruption_active),
     "estimated_arrival_quality": float(lookahead_quality),
+    "min_quality_threshold": float(min_quality_thresh_val),
 }
 
 pred = agent.predict(
@@ -551,7 +568,7 @@ if st.session_state["history"]:
     st.markdown("### 📜 Journey Flight Log (Step-by-Step History)")
     st.dataframe(pd.DataFrame(st.session_state["history"]), use_container_width=True, hide_index=True)
 
-with st.expander("🔍 Inspect Exact 15-Dimensional Normalized Tensor Fed into Neural Network"):
+with st.expander(f"🔍 Inspect Exact {STATE_DIM}-Dimensional Normalized Tensor Fed into Neural Network"):
     s_vec = extract_state_vector(current_state_dict)
     feature_specs = [
         ("Month / 12", f"{current_state_dict['month']}"),
@@ -567,8 +584,8 @@ with st.expander("🔍 Inspect Exact 15-Dimensional Normalized Tensor Fed into N
         ("Temperature / 40", f"{temp_val:.1f} °C"),
         ("Humidity / 100", f"{humidity_val:.0f} %"),
         ("Actual Quality / 100", f"{quality_val:.1f} %"),
-        ("Disruption Active", f"{disruption_active}"),
         ("Lookahead Quality / 100", f"{lookahead_quality:.1f} %"),
+        ("Buyer Min Quality / 100", f"{min_quality_thresh_val:.1f} %"),
     ]
     feature_table = [
         {

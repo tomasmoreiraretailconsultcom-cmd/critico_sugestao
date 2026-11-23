@@ -5,7 +5,7 @@ normalized state space, environmental physics, and economic settlement.
 """
 
 import os
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -42,8 +42,14 @@ NORM_FREIGHT_VALUE = 5000.0
 NORM_TEMPERATURE = 40.0
 NORM_HUMIDITY = 100.0
 NORM_ACTUAL_QUALITY = 100.0
-NORM_DISRUPTION_ACTIVE = 1.0
 NORM_ESTIMATED_ARRIVAL_QUALITY = 100.0
+NORM_MIN_QUALITY_THRESHOLD = 100.0
+
+# Buyer Quality Thresholds & Secondary Buyer Diversion Constants
+PRIMARY_BUYER_QUALITY_THRESHOLD = 70.0
+SECONDARY_BUYER_QUALITY_THRESHOLD = 20.0
+SECONDARY_ROUTE_DIST_MIN_KM = 150.0
+SECONDARY_ROUTE_DIST_MAX_KM = 600.0
 
 # Environmental Physics & Reliability Constants
 NOMINAL_TEMP_SETPOINT = 1.8
@@ -61,14 +67,14 @@ FEATURE_NAMES = [
     "month", "day", "days_in_transit", "deadline_sla_days", "timeoff_sla_days",
     "distance_remaining_km", "initial_distance_km", "transport_avg_velocity",
     "qty_boxes", "freight_value", "temperature", "humidity",
-    "actual_quality", "disruption_active", "estimated_arrival_quality",
+    "actual_quality", "estimated_arrival_quality", "min_quality_threshold",
 ]
 
 ACTION_NAMES = {0: "WAIT", 1: "DEVIATE", 2: "DESTROY"}
 ACTION_LABELS_PT = {0: "ESPERAR", 1: "DESVIAR", 2: "DESTRUIR"}
 ACTION_DESCRIPTIONS = {
     0: "Proceed along planned route under standard operating protocols.",
-    1: "Reroute via express alternate corridor or bypass bottleneck.",
+    1: "Stop current route and divert cargo to a secondary buyer with a lower quality threshold (discounted freight, one-time rerouting fee).",
     2: "Terminate delivery immediately and discard degraded cargo.",
 }
 ACTION_TO_IDX = {
@@ -120,16 +126,21 @@ def compute_derived_features(
 
 
 def compute_freight_value(qty_boxes: Union[int, float]) -> float:
-    """Calculates contract freight revenue tariff: 300.0 + 3.00 * qty_boxes."""
+    """Calculates primary buyer contract freight tariff: 300.0 + 3.00 * qty_boxes."""
     return round(300.0 + 3.00 * float(qty_boxes), 2)
 
 
+def compute_secondary_freight_value(qty_boxes: Union[int, float]) -> float:
+    """Calculates secondary buyer lower-margin freight tariff: 100.0 + 1.50 * qty_boxes."""
+    return round(100.0 + 1.50 * float(qty_boxes), 2)
+
+
 def compute_direct_cost(action: int, state: Dict[str, Any]) -> float:
-    """Calculates daily operating cost (EUR) for executing the given action."""
+    """Calculates daily operating cost or one-time rerouting fee (EUR) for the given action."""
     qty_boxes = float(state.get("qty_boxes", 500.0))
     action_idx = int(action)
     if action_idx == 0:
-        return 30.0 if int(state.get("disruption_active", 0)) == 1 else round(20.0 + 0.04 * qty_boxes, 2)
+        return round(20.0 + 0.04 * qty_boxes, 2)
     if action_idx == 1:
         return round(170.0 + 0.06 * qty_boxes, 2)
     return 0.0
@@ -140,16 +151,26 @@ def compute_terminal_reward(
 ) -> Tuple[float, float]:
     """Calculates terminal contract settlement (raw EUR, scaled RL reward)."""
     qty_boxes = float(next_state.get("qty_boxes", state.get("qty_boxes", 500.0)))
-    if int(action) == 2:
+    action_idx = int(action)
+    if action_idx == 2:
         raw_reward = -(100.0 + 0.20 * qty_boxes)
+    elif action_idx == 1:
+        quality = float(next_state.get("actual_quality", 0.0))
+        min_quality = float(next_state.get("min_quality_threshold", SECONDARY_BUYER_QUALITY_THRESHOLD))
+        secondary_freight = float(next_state.get("freight_value", compute_secondary_freight_value(qty_boxes)))
+        if quality >= min_quality:
+            raw_reward = secondary_freight * (0.70 + 0.30 * (quality / 100.0))
+        else:
+            raw_reward = -(500.0 + 1.50 * qty_boxes)
     else:
         dist_remaining = float(next_state.get("distance_remaining_km", 0.0))
         quality = float(next_state.get("actual_quality", 0.0))
+        min_quality = float(next_state.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD))
         days_in_transit = float(next_state.get("days_in_transit", 0.0))
         deadline_sla = float(next_state.get("deadline_sla_days", 0.0))
         freight_value = float(next_state.get("freight_value", compute_freight_value(qty_boxes)))
 
-        if dist_remaining <= 0.0 and quality >= 25.0:
+        if dist_remaining <= 0.0 and quality >= min_quality:
             sla_penalty = (30.0 + 0.15 * qty_boxes) * max(0.0, days_in_transit - deadline_sla)
             raw_reward = (freight_value * (quality / 100.0)) - sla_penalty
         else:
@@ -171,6 +192,64 @@ def compute_reward(
     else:
         raw_reward = -cost
     return round(raw_reward, 2), round(raw_reward / REWARD_SCALE_DIVISOR, 4)
+
+
+def select_heuristic_action(state: Dict[str, Any]) -> int:
+    """Deterministic domain-rule policy for primary vs. secondary buyer diversion."""
+    dist_remaining = float(state["distance_remaining_km"])
+    temp = float(state["temperature"])
+    humidity = float(state["humidity"])
+    quality = float(state["actual_quality"])
+    transport_v = float(state["transport_avg_velocity"])
+    qty_boxes = float(state["qty_boxes"])
+    freight_value = float(state["freight_value"])
+    days_in_transit = float(state["days_in_transit"])
+    deadline_sla = float(state["deadline_sla_days"])
+    primary_thresh = float(state.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD))
+
+    decay = compute_decay_rate(temp, humidity)
+    qual_after_1 = max(0.0, quality - decay)
+
+    if qual_after_1 < SECONDARY_BUYER_QUALITY_THRESHOLD:
+        return 2
+
+    daily_cap = max(100.0, transport_v * 8.0)
+    days_wait = int(np.ceil(dist_remaining / daily_cap)) if dist_remaining > 0.0 else 1
+
+    qual_wait = max(0.0, quality - days_wait * decay)
+    daily_wait_cost = compute_direct_cost(0, state)
+    reroute_fee = compute_direct_cost(1, state)
+    secondary_freight = compute_secondary_freight_value(qty_boxes)
+
+    expected_deviate_margin = secondary_freight * (0.70 + 0.30 * (qual_after_1 / 100.0)) - reroute_fee
+    if qual_wait >= primary_thresh and (days_in_transit + days_wait) < 15:
+        late_days = max(0.0, (days_in_transit + days_wait) - deadline_sla)
+        sla_penalty = (30.0 + 0.15 * qty_boxes) * late_days
+        expected_wait_margin = freight_value * (qual_wait / 100.0) - sla_penalty - daily_wait_cost * days_wait
+    else:
+        expected_wait_margin = -(500.0 + 1.50 * qty_boxes) - daily_wait_cost * days_wait
+
+    if qual_wait < primary_thresh or expected_deviate_margin > expected_wait_margin:
+        return 1
+
+    return 0
+
+
+def classify_episode_outcome(state_info: Dict[str, Any], history: Sequence[Dict[str, Any]]) -> str:
+    """Classifies terminal episode outcome across training and evaluation."""
+    last_action = history[-1].get("action_name", "") if history else ""
+    quality = float(state_info.get("actual_quality", 0.0))
+    min_thresh = float(state_info.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD))
+
+    if last_action == "DESTROY":
+        return "CUT-LOSS"
+    if last_action == "DEVIATE":
+        return "DEVIATED" if quality >= min_thresh else "SPOILED"
+    if float(state_info.get("distance_remaining_km", 0.0)) <= 0.0 and quality >= min_thresh:
+        return "DELIVERED"
+    if quality < min_thresh:
+        return "SPOILED"
+    return "TIMEOUT"
 
 
 def extract_state_vector(data: Union[pd.Series, Dict[str, Any], np.ndarray]) -> np.ndarray:
@@ -195,6 +274,7 @@ def extract_state_vector(data: Union[pd.Series, Dict[str, Any], np.ndarray]) -> 
     temp = _get("temperature", NOMINAL_TEMP_SETPOINT)
     humidity = _get("humidity", NOMINAL_HUMIDITY_SETPOINT)
     quality = _get("actual_quality", 95.0)
+    min_quality_threshold = _get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD)
 
     derived_timeoff, derived_lookahead = compute_derived_features(
         dist_remaining, transport_v, deadline_sla, days_transit, temp, humidity, quality
@@ -216,8 +296,8 @@ def extract_state_vector(data: Union[pd.Series, Dict[str, Any], np.ndarray]) -> 
         temp / NORM_TEMPERATURE,
         humidity / NORM_HUMIDITY,
         quality / NORM_ACTUAL_QUALITY,
-        float(_get("disruption_active", 0.0)) / NORM_DISRUPTION_ACTIVE,
         lookahead_q / NORM_ESTIMATED_ARRIVAL_QUALITY,
+        min_quality_threshold / NORM_MIN_QUALITY_THRESHOLD,
     ], dtype=np.float32)
 
 
@@ -237,6 +317,6 @@ def denormalize_state_vector(vec: np.ndarray) -> Dict[str, float]:
         "temperature": round(float(vec[10] * NORM_TEMPERATURE), 1),
         "humidity": round(float(vec[11] * NORM_HUMIDITY), 1),
         "actual_quality": round(float(vec[12] * NORM_ACTUAL_QUALITY), 1),
-        "disruption_active": int(round(float(vec[13] * NORM_DISRUPTION_ACTIVE))),
-        "estimated_arrival_quality": round(float(vec[14] * NORM_ESTIMATED_ARRIVAL_QUALITY), 1),
+        "estimated_arrival_quality": round(float(vec[13] * NORM_ESTIMATED_ARRIVAL_QUALITY), 1),
+        "min_quality_threshold": round(float(vec[14] * NORM_MIN_QUALITY_THRESHOLD), 1),
     }

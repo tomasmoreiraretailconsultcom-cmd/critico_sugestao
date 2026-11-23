@@ -220,7 +220,8 @@ def plot_online_metrics(
     outcomes = history.get("outcome", [])
     if outcomes:
         outcome_specs = [
-            ("DELIVERED", f"Delivered (%) [w={win_outcomes}]", "#2ca02c", "-", 2.5),
+            ("DELIVERED", f"Delivered to Primary (%) [w={win_outcomes}]", "#2ca02c", "-", 2.5),
+            ("DEVIATED", f"Diverted to Secondary (%) [w={win_outcomes}]", "#1f77b4", ":", 2.0),
             ("CUT-LOSS", f"Responsible Cut-Loss (%) [w={win_outcomes}]", "#ff7f0e", "--", 2.0),
             ("SPOILED", f"Spoiled / Rejected (%) [w={win_outcomes}]", "#d62728", "-.", 2.0),
         ]
@@ -243,8 +244,8 @@ def plot_online_metrics(
     if qualities:
         ax4.scatter(episodes, qualities, color="#17becf", alpha=0.4, s=16, label="Episode Final Quality")
         ax4.plot(episodes, moving_average(qualities, window=win), color="#0f7380", lw=2.5, label=f"Trend (w={win})")
-        ax4.axhline(75.0, color="#2ca02c", ls=":", lw=1.2, label="Premium Threshold (75%)")
-        ax4.axhline(25.0, color="#d62728", ls=":", lw=1.2, label="Rejection Floor (25%)")
+        ax4.axhline(70.0, color="#2ca02c", ls=":", lw=1.2, label="Primary Buyer Threshold (70%)")
+        ax4.axhline(20.0, color="#d62728", ls=":", lw=1.2, label="Secondary Buyer Floor (20%)")
         ax4.set_ylim(-5, 105)
     _style_axis(
         ax4,

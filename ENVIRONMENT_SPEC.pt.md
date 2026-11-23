@@ -2,9 +2,9 @@
 
 ## 1. Visão Geral e Arquitetura de Simulação
 
-O ambiente de gémeo digital (`DeliveryEnvironment` em `train_online/environment.py`) simula o trânsito frigorífico passo a passo sob a perspetiva de uma transportadora comercial. Em cada época de decisão $t$, o agente recebe o vetor de estado canónico de 15 dimensões $s_t \in \mathbb{R}^{15}$ e seleciona uma ação $a_t \in \{0, 1, 2\}$.
+O ambiente de gémeo digital (`DeliveryEnvironment` em `train_online/environment.py`) simula o trânsito frigorífico passo a passo sob a perspetiva de uma transportadora comercial. Em cada época de decisão $t$, o agente recebe o vetor de estado canónico de 15 dimensões $s_t \in \mathbb{R}^{15}$ (incluindo o limiar mínimo de qualidade `min_quality_threshold` do comprador ativo) e seleciona uma ação $a_t \in \{0, 1, 2\}$.
 
-O método `step(action)` do ambiente executa as transições físicas, térmicas e rodoviárias, retornando:
+O método `step(action)` do ambiente executa as transições físicas, térmicas e económicas, retornando:
 
 $$\left(s_{t+1},\; r_{\text{scaled}},\; \text{done},\; \text{info}\right) = \text{env.step}(a_t)$$
 
@@ -18,11 +18,10 @@ $$\left(s_{t+1},\; r_{\text{scaled}},\; \text{done},\; \text{info}\right) = \tex
         ┌────────────────────────────────────────────────────────┐
         │            Ambiente: env.step(action)                  │
         │                                                        │
-        │  1. Física Espacial (Distância e Velocidade)           │
-        │  2. Dinâmica de Incidentes e Bloqueios                 │
-        │  3. Termodinâmica e Degradação de Frescura             │
-        │  4. Features Derivadas (Folga SLA e Lookahead)         │
-        │  5. Terminação e Liquidação de Margem Operacional      │
+        │  1. Física Espacial (Velocidade × Horas de Condução)   │
+        │  2. Termodinâmica e Degradação de Frescura             │
+        │  3. Features Derivadas (Folga SLA e Lookahead)         │
+        │  4. Terminação e Liquidação por Tipo de Comprador      │
         └───────────────────────────┬────────────────────────────┘
                                     │ Retorna: (s_{t+1}, reward, done, info)
                                     ▼
@@ -43,18 +42,18 @@ A capacidade diária nominal de trânsito é:
 $$\text{daily\_capacity} = \max(100.0,\; \text{transport\_avg\_velocity} \times 8\text{ h/dia})$$
 
 * **Ação 0: `ESPERAR / Condução Padrão`**:
-  * **Com estrada desimpedida (`disruption_active == 0`)**:
-    * Avanço: $\Delta d \sim \text{Uniform}(380.0, 440.0) \times (\text{transport\_avg\_velocity} / 50.0)\text{ km/dia}$
-  * **Com bloqueio rodoviário (`disruption_active == 1`)**:
-    * Avanço: $\Delta d \sim \text{Uniform}(0.0, 50.0) \times (\text{transport\_avg\_velocity} / 50.0)\text{ km/dia}$
+  * As horas diárias de condução são amostradas em torno do turno de 8 horas:
+    $$h \sim \text{Uniform}(7.0, 9.0)\text{ h}$$
+  * Com $10\%$ de probabilidade diária, um atraso parcial (tráfego/fronteira/meteorologia) reduz a condução em $\delta_h \sim \text{Uniform}(2.0, 5.0)\text{ h}$:
+    $$h_{\text{eff}} = \max(0.0,\; h - \delta_h)$$
   * **Atualização da Distância**:
+    $$\Delta d = \text{transport\_avg\_velocity} \times h_{\text{eff}}$$
     $$\text{distance\_remaining\_km}_{t+1} = \max(0.0,\; \text{distance\_remaining\_km}_t - \Delta d)$$
 
-* **Ação 1: `DESVIAR / Corredor Expresso`**:
-  * O veículo desvia por via rápida ou itinerário expresso.
-  * Avanço: $\Delta d \sim \text{Uniform}(580.0, 660.0) \times (\text{transport\_avg\_velocity} / 50.0)\text{ km/dia}$
-  * **Atualização da Distância**:
-    $$\text{distance\_remaining\_km}_{t+1} = \max(0.0,\; \text{distance\_remaining\_km}_t - \Delta d)$$
+* **Ação 1: `DESVIAR / Comprador Secundário`**:
+  * A rota original é interrompida de imediato e é gerada uma nova rota/contrato para um comprador secundário com limiar de qualidade muito inferior (`20.0%` vs. `70.0%` do comprador primário) e tarifa de margem reduzida ($100.0 + 1.50 \times \text{qty\_boxes}$).
+  * Nova distância da rota: $d_{\text{new}} \sim \text{Uniform}(150.0, 600.0)\text{ km}$, com novo prazo SLA.
+  * O episódio termina e liquida de imediato sob o contrato do comprador secundário (permitindo `DESVIAR` no máximo uma vez por episódio).
 
 * **Ação 2: `DESTRUIR / Abate de Emergência`**:
   * Viagem abortada; o camião estaciona para entrega dos resíduos orgânicos em centro autorizado.
@@ -63,28 +62,10 @@ $$\text{daily\_capacity} = \max(100.0,\; \text{transport\_avg\_velocity} \times 
 
 ---
 
-### Subsistema B: Incidentes Rodoviários e Desvios
-
-* **Ação 1: `DESVIAR`**:
-  * **Contorna o bloqueio de imediato**:
-    $$\text{disruption\_active}_{t+1} = 0$$
-
-* **Ação 0: `ESPERAR`**:
-  * **Se bloqueado (`disruption_active == 1`)**:
-    * $35\%$ de probabilidade de desobstrução policial/rodoviária ($\text{disruption\_active} \leftarrow 0$).
-    * $65\%$ de persistência do bloqueio ($\text{disruption\_active}$ mantém-se $1$).
-  * **Se desimpedido (`disruption_active == 0`)**:
-    * $10\%$ de risco estocástico de novo bloqueio ($\text{disruption\_active} \leftarrow 1$).
-
-* **Ação 2: `DESTRUIR`**:
-  * Transporte cancelado: $\text{disruption\_active}_{t+1} = 0$.
-
----
-
-### Subsistema C: Termodinâmica Frigorífica e Degradação Biológica
+### Subsistema B: Termodinâmica Frigorífica e Degradação Biológica
 
 #### 1. Evolução da Temperatura e Humidade ($T, H$):
-O subsistema C reproduz a termodinâmica autêntica de um semirreboque frigorífico (*reefer*) com controlo microprocessado e inércia térmica da carga:
+O subsistema B reproduz a termodinâmica autêntica de um semirreboque frigorífico (*reefer*) com controlo microprocessado e inércia térmica da carga:
 
 * **Modo 1: Refrigeração Nominal Controlada ($95.0\%$ de probabilidade diária quando sem avaria)**:
   O grupo frigorífico mantém a carga na janela ótima ($0.0^\circ\text{C} \text{ a } 3.5^\circ\text{C}$) se já nominal, ou arrefece gradualmente por inércia térmica sem recorte instantâneo para $3.5^\circ\text{C}$:
@@ -124,7 +105,7 @@ $$\text{actual\_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_t - \te
 
 ---
 
-### Subsistema D: Features Analíticas Derivadas
+### Subsistema C: Features Analíticas Derivadas
 
 * **Folga SLA (`timeoff_sla_days`)**:
   $$\text{days\_needed}_{t+1} = \left\lceil \frac{\text{distance\_remaining\_km}_{t+1}}{\text{daily\_capacity}} \right\rceil$$
@@ -135,51 +116,56 @@ $$\text{actual\_quality}_{t+1} = \max\left(0.0,\; \text{actual\_quality}_t - \te
 
 ---
 
-### Subsistema E: Constantes Comerciais
+### Subsistema D: Parâmetros Comerciais e da Encomenda
 
-* `qty_boxes`: volume físico da carga.
-* `freight_value`: receita de frete contratual $= 300.0 + (3.00 \times \text{qty\_boxes})$.
-* `initial_distance_km`: distância inicial de referência da expedição.
-* `deadline_sla_days`: prazo contratual acordado com o cliente.
-* `transport_avg_velocity`: capacidade de velocidade média da frota.
+Estes parâmetros mantêm-se constantes ao longo da rota primária (em `DEVIATE`, os campos contratuais `freight_value`, `initial_distance_km` e `deadline_sla_days` passam para o contrato do comprador secundário na liquidação imediata):
+* `qty_boxes`: volume físico da carga (invariante durante todo o episódio).
+* `freight_value`: receita de frete contratual — Primário $= 300.0 + (3.00 \times \text{qty\_boxes})$; Secundário $= 100.0 + (1.50 \times \text{qty\_boxes})$.
+* `initial_distance_km`: distância inicial de referência da expedição (atualizada em `DEVIATE`).
+* `deadline_sla_days`: prazo contratual acordado com o cliente (atualizado em `DEVIATE`).
+* `transport_avg_velocity`: capacidade de velocidade média da frota (invariante durante todo o episódio).
 
 ---
 
-### Subsistema F: Condições de Término do Episódio (`done`)
+### Subsistema E: Condições de Término do Episódio (`done`)
 
 O episódio termina (`done = True`) se:
-1. $\text{distance\_remaining\_km} \le 0.0$ (Chegada ao cais).
-2. $\text{action} == 2$ (`DESTROY`) (Abate de emergência).
-3. $\text{days\_in\_transit} \ge 15\text{ dias}$ (Limite máximo de dias em viagem).
+1. $\text{distance\_remaining\_km} \le 0.0$ (Chegada ao cais do comprador primário).
+2. $\text{action} == 1$ (`DEVIATE`) (Desvio para comprador secundário com liquidação imediata).
+3. $\text{action} == 2$ (`DESTROY`) (Abate de emergência).
+4. $\text{days\_in\_transit} \ge 15\text{ dias}$ (Limite máximo de dias em viagem).
 
 ---
 
-### Subsistema G: Modelo de Recompensa da Margem Operacional da Transportadora ($\mathcal{R}$)
+### Subsistema F: Modelo de Recompensa da Margem Operacional da Transportadora ($\mathcal{R}$)
 
-A função de recompensa reproduz a dinâmica financeira autêntica de uma transportadora:
+A função de recompensa reproduz a dinâmica financeira autêntica de uma transportadora com tarifas distintas por tipo de comprador:
 1. **Transição Intermédia (`done = False`)**:
-   Queima de capital diário em gasóleo, energia reefer, salários de motoristas e portagens:
+   Queima de capital diário em gasóleo, energia reefer e salários de motoristas:
    $$r_{\text{step}} = -\frac{\text{direct\_cost}}{\text{REWARD\_SCALE\_DIVISOR}}$$
    * $\text{Ação 0 (ESPERAR)}$:
-     * Rota livre: $\text{direct\_cost} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
-     * Bloqueio ativo: $\text{direct\_cost} = 30.0\text{ €}$
+     * $\text{direct\_cost} = 20.0 + (0.04 \times \text{qty\_boxes})\text{ €}$
    * $\text{Ação 1 (DESVIAR)}$:
-     * $\text{direct\_cost} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
+     * Taxa única de redirecionamento/intermediação: $\text{direct\_cost} = 170.0 + (0.06 \times \text{qty\_boxes})\text{ €}$
    * $\text{Ação 2 (DESTRUIR)}$:
      * Terminação imediata; custo operacional de condução é $0.0\text{ €}$.
 
 2. **Transição Terminal (`done = True`): $r_{\text{terminal}}$**:
-   Na terminação, liquida-se o contrato. Crucialmente, em ações sem destruição ($\text{action} \ne 2$), o custo operacional direto do último dia ($\text{direct\_cost}$) é deduzido da liquidação bruta terminal:
+   Na terminação, liquida-se o contrato ativo. Crucialmente, em ações sem destruição ($\text{action} \ne 2$), o custo direto / taxa de redirecionamento ($\text{direct\_cost}$) é deduzido da liquidação bruta terminal:
    $$r_{\text{terminal}} = \begin{cases}
    \dfrac{\text{settlement} - \text{direct\_cost}}{\text{REWARD\_SCALE\_DIVISOR}}, & \text{se } \text{action} \in \{0, 1\} \text{ (ESPERAR ou DESVIAR)} \\[10pt]
    \dfrac{\text{settlement}}{\text{REWARD\_SCALE\_DIVISOR}}, & \text{se } \text{action} = 2 \text{ (DESTRUIR: taxa de abate cobre o encerramento)}
    \end{cases}$$
 
    Os valores contratuais de liquidação bruta ($\text{settlement}$) são:
-   * **Chegada ao Cais com Carga Viável** ($\text{distance\_remaining\_km} \le 0.0$ e $\text{actual\_quality} \ge 25.0\%$):
+   * **Chegada ao Cais do Comprador Primário com Carga Viável** ($\text{action} = 0$, $\text{distance\_remaining\_km} \le 0.0$ e $\text{actual\_quality} \ge 70.0\%$):
+     $$\text{freight\_primary} = 300.0 + 3.00 \times \text{qty\_boxes}$$
      $$\text{sla\_penalty} = (30.0 + 0.15 \times \text{qty\_boxes}) \times \max(0,\; \text{days\_in\_transit} - \text{deadline\_sla\_days})$$
-     $$\text{settlement} = \left[\text{freight\_value} \times \left(\frac{\text{actual\_quality}}{100.0}\right)\right] - \text{sla\_penalty}$$
-   * **Rejeição no Cais / Carga Estragada** ($\text{actual\_quality} < 25.0\%$ ou tempo esgotado):
+     $$\text{settlement} = \left[\text{freight\_primary} \times \left(\frac{\text{actual\_quality}}{100.0}\right)\right] - \text{sla\_penalty}$$
+   * **Desvio para Comprador Secundário com Carga Viável** ($\text{action} = 1$ e $\text{actual\_quality} \ge 20.0\%$):
+     $$\text{freight\_secondary} = 100.0 + 1.50 \times \text{qty\_boxes}$$
+     $$\text{settlement} = \text{freight\_secondary} \times \left(0.70 + 0.30 \times \frac{\text{actual\_quality}}{100.0}\right)$$
+   * **Rejeição no Cais / Carga Estragada** ($\text{actual\_quality} < \text{min\_quality\_threshold}$ ou tempo esgotado):
      $$\text{settlement} = -(500.0 + 1.50 \times \text{qty\_boxes})$$
    * **Abate de Emergência (`DESTRUIR`)**:
      * Taxa estática por caixa, independente da qualidade atual: $\text{settlement} = -(100.0 + 0.20 \times \text{qty\_boxes})$
@@ -192,61 +178,49 @@ A função de recompensa reproduz a dinâmica financeira autêntica de uma trans
 def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
     if self.is_done:
         return extract_state_vector(self.current_state), 0.0, True, {
-            "raw_reward": 0.0,
-            "state": self.current_state,
-            "state_dict": self.current_state,
-            "status": "already_done",
+            "raw_reward": 0.0, "state_dict": self.current_state, "status": "already_done"
         }
 
     s = self.current_state
     action_idx = int(action)
     transport_v = float(s["transport_avg_velocity"])
-    speed_ratio = transport_v / 50.0
-
-    if action_idx == 1:  # DESVIAR
-        advance_km = float(self.rng.uniform(580.0, 660.0)) * speed_ratio
-        disruption = 0
-    elif action_idx == 2:  # DESTRUIR
-        advance_km = 0.0
-        disruption = 0
-    else:  # ESPERAR
-        if s["disruption_active"] == 1:
-            advance_km = float(self.rng.uniform(0.0, 50.0)) * speed_ratio
-            disruption = 0 if self.rng.random() < 0.35 else 1
-        else:
-            advance_km = float(self.rng.uniform(380.0, 440.0)) * speed_ratio
-            disruption = 1 if self.rng.random() < 0.10 else 0
-
-    dist_left = max(0.0, s["distance_remaining_km"] - advance_km) if action_idx != 2 else float(s["distance_remaining_km"])
     days_in_transit = s["days_in_transit"] + 1
 
     decay = compute_decay_rate(float(s["temperature"]), float(s["humidity"]))
     quality = max(0.0, float(s["actual_quality"]) - decay) if action_idx != 2 else 0.0
     temp, humidity = self._step_thermal_physics(float(s["temperature"]), float(s["humidity"]))
 
-    next_s = dict(s)
-    next_s.update({
+    if action_idx == 1:
+        route_updates = self._generate_secondary_buyer_route(s, days_in_transit, transport_v)
+        self.is_done = True
+    else:
+        if action_idx == 2:
+            dist_left = float(s["distance_remaining_km"])
+        else:
+            driving_hours = float(self.rng.uniform(7.0, 9.0))
+            if self.rng.random() < 0.10:
+                driving_hours = max(0.0, driving_hours - float(self.rng.uniform(2.0, 5.0)))
+            dist_left = max(0.0, float(s["distance_remaining_km"]) - transport_v * driving_hours)
+
+        route_updates = {"distance_remaining_km": round(dist_left, 1)}
+        self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
+
+    self.current_state = {
+        **s,
+        **route_updates,
         "action_idx": action_idx,
+        "step_day": int(s.get("step_day", 1)) + 1,
         "days_in_transit": days_in_transit,
         "day": (s["day"] % 30) + 1,
-        "distance_remaining_km": round(dist_left, 1),
         "transport_avg_velocity": transport_v,
-        "temperature": round(temp, 1),
-        "humidity": round(humidity, 1),
+        "temperature": temp,
+        "humidity": humidity,
         "actual_quality": round(quality, 1),
-        "disruption_active": disruption,
-    })
-    self.current_state = next_s
+    }
     self._update_derived_features()
-
-    self.is_done = (dist_left <= 0.0) or (action_idx == 2) or (days_in_transit >= self.max_transit_days)
     raw_reward, scaled_reward = compute_reward(s, action_idx, self.current_state, done=self.is_done)
-
-    next_state_vec = extract_state_vector(self.current_state)
-    return next_state_vec, scaled_reward, self.is_done, {
-        "raw_reward": raw_reward,
-        "state": self.current_state,
-        "state_dict": self.current_state,
+    return extract_state_vector(self.current_state), scaled_reward, self.is_done, {
+        "raw_reward": raw_reward, "state_dict": self.current_state
     }
 ```
 
