@@ -1,6 +1,7 @@
 """
 Generates data/dataset_1500_deliveries_batch.csv by rolling out a noisy expert
-behavioral policy across stratified order profiles inside DeliveryEnvironment.
+behavioral policy across stratified order profiles and domain-randomized
+client business rules inside DeliveryEnvironment.
 """
 
 import os
@@ -15,8 +16,9 @@ from domain import (
     NOMINAL_HUMIDITY_MIN,
     NOMINAL_TEMP_MAX,
     NOMINAL_TEMP_MIN,
-    PRIMARY_BUYER_QUALITY_THRESHOLD,
+    ClientBusinessRules,
     compute_freight_value,
+    sample_random_client_rules,
     select_heuristic_action,
 )
 from train_online.environment import DeliveryEnvironment
@@ -29,7 +31,11 @@ def _sample_uniform(rng: np.random.Generator, low: float, high: float) -> float:
 
 
 def _sample_order_profile(
-    order_idx: int, rng: np.random.Generator, boxes: int, freight_val: float
+    order_idx: int,
+    rng: np.random.Generator,
+    boxes: int,
+    freight_val: float,
+    rules: ClientBusinessRules,
 ) -> Dict[str, Any]:
     """Samples initial delivery parameters across nominal and corner-case strata."""
     temp = _sample_uniform(rng, NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX)
@@ -75,7 +81,7 @@ def _sample_order_profile(
         days_in_transit = int(rng.integers(1, 5))
         temp = _sample_uniform(rng, 22.0, 38.0)
         humidity = _sample_uniform(rng, 70.0, 95.0)
-        quality = round(float(rng.choice([0.0, rng.uniform(0.0, 22.0)])), 1)
+        quality = round(float(rng.choice([0.0, rng.uniform(0.0, max(22.0, rules.secondary_min_quality + 5.0))])), 1)
     elif order_idx <= 1270:
         dist_total = _sample_uniform(rng, 800.0, 1600.0)
         dist_remaining = round(float(rng.choice([0.0, rng.uniform(5.0, 80.0)])), 1)
@@ -114,14 +120,17 @@ def _sample_order_profile(
         "temperature": temp,
         "humidity": humidity,
         "actual_quality": quality,
-        "min_quality_threshold": PRIMARY_BUYER_QUALITY_THRESHOLD,
+        "min_quality_threshold": rules.primary_min_quality,
+        "secondary_min_quality": rules.secondary_min_quality,
         "is_deviated": 0,
     }
 
 
-def _select_behavior_action(state: Dict[str, Any], rng: np.random.Generator) -> int:
+def _select_behavior_action(
+    state: Dict[str, Any], rng: np.random.Generator, rules: ClientBusinessRules
+) -> int:
     """Noisy expert behavioral policy for offline batch transition generation."""
-    best_action = select_heuristic_action(state)
+    best_action = select_heuristic_action(state, rules=rules)
     if best_action == 2:
         return 2 if rng.random() < 0.94 else (1 if rng.random() < 0.5 else 0)
     if best_action == 1:
@@ -139,17 +148,21 @@ def generate_dataset(
     records: List[Dict[str, Any]] = []
 
     for order_idx in range(1, n_orders + 1):
+        rules = sample_random_client_rules(rng)
         boxes = int(rng.choice([150, 300, 500, 600, 800, 1000, 1200]))
-        profile = _sample_order_profile(order_idx, rng, boxes, compute_freight_value(boxes))
-        _, state = env.reset(order_dict=profile)
+        profile = _sample_order_profile(
+            order_idx, rng, boxes, compute_freight_value(boxes, rules), rules
+        )
+        _, state = env.reset(order_dict=profile, client_rules=rules)
 
         while not env.is_done and state["step_day"] <= 15:
-            action = _select_behavior_action(state, rng)
+            action = _select_behavior_action(state, rng, rules=rules)
             _, scaled_r, is_done, info = env.step(action)
             raw_r = info["raw_reward"]
 
             records.append({
                 "order_id": state["order_id"],
+                "client_name": state["client_name"],
                 "step_day": state["step_day"],
                 "month": state["month"],
                 "day": state["day"],
@@ -161,11 +174,20 @@ def generate_dataset(
                 "transport_avg_velocity": state["transport_avg_velocity"],
                 "qty_boxes": state["qty_boxes"],
                 "freight_value": state["freight_value"],
+                "episode_scale": state["episode_scale"],
                 "temperature": state["temperature"],
                 "humidity": state["humidity"],
                 "actual_quality": round(state["actual_quality"], 1),
                 "estimated_arrival_quality": state["estimated_arrival_quality"],
                 "min_quality_threshold": state["min_quality_threshold"],
+                "secondary_min_quality": state["secondary_min_quality"],
+                "primary_freight_ratio": state["primary_freight_ratio"],
+                "secondary_freight_ratio": state["secondary_freight_ratio"],
+                "rejection_penalty_ratio": state["rejection_penalty_ratio"],
+                "destroy_fee_ratio": state["destroy_fee_ratio"],
+                "wait_daily_cost_ratio": state["wait_daily_cost_ratio"],
+                "deviate_fee_ratio": state["deviate_fee_ratio"],
+                "sla_daily_penalty_ratio": state["sla_daily_penalty_ratio"],
                 "is_last_step": is_done,
                 "action": ACTION_NAMES[action],
                 "action_idx": action,
@@ -177,7 +199,7 @@ def generate_dataset(
     df = pd.DataFrame(records)
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     df.to_csv(output_path, index=False)
-    print(f"Generated {len(df)} transitions across {n_orders} orders.")
+    print(f"Generated {len(df)} transitions across {n_orders} domain-randomized orders.")
     print(f"Saved to: {output_path}")
     print("\nAction Distribution:")
     print(df["action"].value_counts())

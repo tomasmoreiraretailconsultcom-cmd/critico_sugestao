@@ -130,6 +130,10 @@ class OnlineRLAgent:
         best_idx = int(np.argmax(probs))
         confidence = float(probs[best_idx])
 
+        episode_scale = None
+        if isinstance(state, (dict, pd.Series)) and "episode_scale" in state and not pd.isna(state["episode_scale"]):
+            episode_scale = float(state["episode_scale"])
+
         action_details = sorted(
             [
                 {
@@ -139,6 +143,7 @@ class OnlineRLAgent:
                     "description": ACTION_DESCRIPTIONS[idx],
                     "prob": float(probs[idx]),
                     "q_value": float(min_q[idx]),
+                    "expected_eur": round(float(min_q[idx]) * episode_scale, 2) if episode_scale is not None else None,
                 }
                 for idx in range(NUM_ACTIONS)
             ],
@@ -160,6 +165,11 @@ class OnlineRLAgent:
             "probabilities": {ACTION_NAMES[i]: round(float(probs[i]), 4) for i in range(NUM_ACTIONS)},
             "probabilities_pt": {ACTION_LABELS_PT[i]: round(float(probs[i]), 4) for i in range(NUM_ACTIONS)},
             "q_values": {ACTION_NAMES[i]: round(float(min_q[i]), 3) for i in range(NUM_ACTIONS)},
+            "expected_eur": (
+                {ACTION_NAMES[i]: round(float(min_q[i]) * episode_scale, 2) for i in range(NUM_ACTIONS)}
+                if episode_scale is not None
+                else None
+            ),
             "candidates": candidates,
             "disqualified": disqualified,
         }

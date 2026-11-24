@@ -19,10 +19,8 @@ from domain import (
     BEST_ACTOR_FILENAME,
     BEST_CRITIC_FILENAME,
     CHECKPOINT_DIR,
-    PRIMARY_BUYER_QUALITY_THRESHOLD,
     REPLAY_BUFFER_FILENAME,
     ROOT_DIR,
-    SECONDARY_BUYER_QUALITY_THRESHOLD,
     classify_episode_outcome,
 )
 from train_online.environment import DeliveryEnvironment
@@ -40,10 +38,11 @@ def fixed_wait_policy(_state: Dict[str, Any]) -> int:
 
 
 def heuristic_rule_policy(state: Dict[str, Any]) -> int:
-    """Reactive rule-based baseline using only current cargo quality."""
+    """Reactive rule-based baseline using only current cargo quality and active buyer thresholds."""
     quality = float(state["actual_quality"])
-    primary_thresh = float(state.get("min_quality_threshold", PRIMARY_BUYER_QUALITY_THRESHOLD))
-    if quality < SECONDARY_BUYER_QUALITY_THRESHOLD:
+    primary_thresh = float(state["min_quality_threshold"])
+    secondary_thresh = float(state["secondary_min_quality"])
+    if quality < secondary_thresh:
         return 2
     if quality < primary_thresh:
         return 1
@@ -55,8 +54,8 @@ def evaluate_policy(
     policy_fn: Callable[[Dict[str, Any]], int],
     seeds: Sequence[int],
 ) -> Tuple[Dict[str, Any], List[float]]:
-    """Evaluates a policy across paired seeds inside DeliveryEnvironment."""
-    env = DeliveryEnvironment(max_transit_days=15, seed=BASE_EVAL_SEED)
+    """Evaluates a policy across paired seeds with randomized client rules inside DeliveryEnvironment."""
+    env = DeliveryEnvironment(max_transit_days=15, seed=BASE_EVAL_SEED, randomize_client=True)
     raw_rewards: List[float] = []
     scaled_rewards: List[float] = []
     final_qualities: List[float] = []

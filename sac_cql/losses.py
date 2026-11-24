@@ -5,7 +5,7 @@ Math:
   Bellman target:
     V(s') = sum_a pi(a|s') * [min_i Q_tgt_i(s', a) - alpha * log pi(a|s')]
     y = r + gamma * (1 - d) * V(s')
-    L_critic = MSE(Q1(s, a), y) + MSE(Q2(s, a), y) + L_cql
+    L_critic = Huber(Q1(s, a), y) + Huber(Q2(s, a), y) + L_cql
 
   Actor loss:
     L_actor = E_s [ sum_a pi(a|s) * (alpha * log pi(a|s) - min_i Q_i(s, a)) ]
@@ -51,7 +51,7 @@ class DiscreteSACCQLLoss:
             target_q = batch.rewards + self.gamma * (1.0 - batch.dones) * next_v
 
         q1_pred, q2_pred = self.critic.q_values(batch.states, batch.actions)
-        bellman_loss = F.mse_loss(q1_pred, target_q) + F.mse_loss(q2_pred, target_q)
+        bellman_loss = F.smooth_l1_loss(q1_pred, target_q) + F.smooth_l1_loss(q2_pred, target_q)
 
         if self.cql is None:
             return bellman_loss, None, None, None

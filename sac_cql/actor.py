@@ -20,7 +20,7 @@ class ActorOutput(NamedTuple):
 class DiscreteActor(nn.Module):
     """Policy network outputting a categorical distribution over discrete actions."""
 
-    def __init__(self, state_dim: int = 15, num_actions: int = 3, min_log_prob: float = -20.0):
+    def __init__(self, state_dim: int = 22, num_actions: int = 3, min_log_prob: float = -20.0):
         super().__init__()
         self.num_actions = num_actions
         self.min_log_prob = min_log_prob

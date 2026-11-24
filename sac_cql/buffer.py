@@ -29,7 +29,7 @@ class ReplayBuffer:
 
     def __init__(
         self,
-        state_dim: int = 15,
+        state_dim: int = 22,
         capacity: int = 100_000,
         device: Union[torch.device, str] = "cpu",
     ):

@@ -47,20 +47,23 @@ VAL_BASE_SEED = 5_000
 
 def _evaluate_validation_return(
     agent: OnlineRLAgent, n_episodes: int = VAL_EPISODES, base_seed: int = VAL_BASE_SEED
-) -> float:
-    """Evaluates deterministic policy mean raw EUR margin across disjoint validation seeds."""
-    val_env = DeliveryEnvironment(seed=base_seed)
-    returns: List[float] = []
+) -> tuple[float, float]:
+    """Evaluates deterministic policy mean scaled return and raw EUR across randomized client seeds."""
+    val_env = DeliveryEnvironment(seed=base_seed, randomize_client=True)
+    scaled_returns: List[float] = []
+    raw_returns: List[float] = []
     for i in range(n_episodes):
         _, s = val_env.reset(seed=base_seed + i)
-        ep_raw = 0.0
+        ep_scaled, ep_raw = 0.0, 0.0
         while not val_env.is_done:
             a = agent.act(s, evaluate=True)
-            _, _, _, info = val_env.step(a)
+            _, scaled_r, _, info = val_env.step(a)
+            ep_scaled += float(scaled_r)
             ep_raw += float(info["raw_reward"])
             s = info["state_dict"]
-        returns.append(ep_raw)
-    return float(np.mean(returns))
+        scaled_returns.append(ep_scaled)
+        raw_returns.append(ep_raw)
+    return float(np.mean(scaled_returns)), float(np.mean(raw_returns))
 
 
 def train_online() -> None:
@@ -83,11 +86,11 @@ def train_online() -> None:
         gamma=GAMMA,
         tau=TAU,
     )
-    env = DeliveryEnvironment(seed=SEED)
+    env = DeliveryEnvironment(seed=SEED, randomize_client=True)
 
-    best_val_return = _evaluate_validation_return(agent)
+    best_val_scaled, init_val_eur = _evaluate_validation_return(agent)
     saved = agent.save_checkpoints(prefix=ONLINE_PREFIX)
-    print(f" [Init Validation] Return: {best_val_return:+.2f} EUR | Saved baseline -> {saved['actor']}")
+    print(f" [Init Validation] Scaled Return: {best_val_scaled:+.4f} | Mean EUR: {init_val_eur:+.2f} EUR | Saved baseline -> {saved['actor']}")
 
     start_time = time.time()
     total_transitions = 0
@@ -133,18 +136,18 @@ def train_online() -> None:
             online_history[k].append(v)
 
         if ep % SAVE_FREQ == 0 or ep == EPISODES:
-            val_return = _evaluate_validation_return(agent)
-            if val_return >= best_val_return:
-                best_val_return = val_return
+            val_scaled, val_eur = _evaluate_validation_return(agent)
+            if val_scaled >= best_val_scaled:
+                best_val_scaled = val_scaled
                 saved = agent.save_checkpoints(prefix=ONLINE_PREFIX)
                 print(
-                    f" [Saved Best Checkpoint] Val Return: {val_return:+.2f} EUR "
-                    f"(Best: {best_val_return:+.2f} EUR) -> {saved['actor']}"
+                    f" [Saved Best Checkpoint] Val Scaled: {val_scaled:+.4f} (Best: {best_val_scaled:+.4f}) "
+                    f"| Mean EUR: {val_eur:+.2f} EUR -> {saved['actor']}"
                 )
             else:
                 print(
-                    f" [Skipped Checkpoint] Val Return: {val_return:+.2f} EUR "
-                    f"< Best: {best_val_return:+.2f} EUR"
+                    f" [Skipped Checkpoint] Val Scaled: {val_scaled:+.4f} < Best: {best_val_scaled:+.4f} "
+                    f"| Mean EUR: {val_eur:+.2f} EUR"
                 )
 
     delivered = outcome_counts["DELIVERED"]

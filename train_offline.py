@@ -20,7 +20,6 @@ from domain import (
     GAMMA,
     NUM_ACTIONS,
     REPLAY_BUFFER_FILENAME,
-    REWARD_SCALE_DIVISOR,
     STATE_DIM,
     TAU,
     extract_state_vector,
@@ -72,7 +71,7 @@ def _build_tensor_dataset(df: pd.DataFrame, target_orders: Set[str]) -> TensorDa
             terminal = done or i == n - 1
             s_list.append(states[i])
             a_list.append(int(row["action_idx"]))
-            r_list.append(float(row.get("reward_scaled", row.get("reward", 0.0) / REWARD_SCALE_DIVISOR)))
+            r_list.append(float(row["reward_scaled"]))
             ns_list.append(zero_state if terminal else states[i + 1])
             d_list.append(1.0 if terminal else 0.0)
 
