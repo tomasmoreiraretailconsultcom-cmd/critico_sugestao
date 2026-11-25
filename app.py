@@ -272,17 +272,17 @@ def _detect_events(state_before: Dict[str, Any], state_after: Dict[str, Any], ac
     events: List[str] = []
     t_before, t_after = float(state_before["temperature"]), float(state_after["temperature"])
     if (t_after != t_before and t_after >= 20.0) or (t_after > 18.0 >= t_before):
-        events.append("🚨 Reefer Breakdown (Temp Spike)")
+        events.append("Reefer Breakdown (Temp Spike)")
     elif t_after > 3.5 >= t_before:
-        events.append("⚠️ Thermal Drift / Cooling Alert")
+        events.append("Thermal Drift / Cooling Alert")
 
     if action_idx == 1:
         new_thresh = float(state_after.get("min_quality_threshold", DEFAULT_CLIENT_RULES.secondary_min_quality))
-        events.append(f"🔀 Diverted & Settled with Secondary Buyer (Min Qual ≥ {new_thresh:.0f}%)")
+        events.append(f"Diverted & Settled with Secondary Buyer (Min Qual ≥ {new_thresh:.0f}%)")
     elif float(state_after["distance_remaining_km"]) <= 0.0 and action_idx != 2:
-        events.append("🏁 Dock Arrival")
+        events.append("Dock Arrival")
     elif action_idx == 2:
-        events.append("🛑 Scrapped")
+        events.append("Scrapped")
 
     return ", ".join(events) if events else "Normal Transit"
 
@@ -373,15 +373,15 @@ active_rules = _get_active_rules()
 st.session_state["env"].set_client_rules(active_rules)
 
 with st.sidebar:
-    st.markdown("### 🏢 Active Client Profile")
+    st.markdown("### Active Client Profile")
     st.caption(f"**Profile:** {active_rules.name}")
     st.caption(f"**Primary Margin:** {active_rules.primary_base_fee:,.0f} € + {active_rules.primary_margin_per_box:.2f} €/box")
     st.caption(f"**Secondary Margin:** {active_rules.secondary_base_fee:,.0f} € + {active_rules.secondary_margin_per_box:.2f} €/box")
     st.caption(f"**Quality Floors:** Primary ≥ {active_rules.primary_min_quality:.0f}% | Secondary ≥ {active_rules.secondary_min_quality:.0f}%")
-    st.caption("Edit all client rules in the **⚙️ Client Business Rules** tab.")
+    st.caption("Edit client rules in the **Client Business Rules** tab.")
 
     st.markdown("---")
-    st.markdown("### 🎯 Decision Boundaries")
+    st.markdown("### Decision Boundaries")
     autonomy_threshold_pct = st.slider(
         "Autonomy Threshold (τ)",
         min_value=50,
@@ -403,9 +403,9 @@ with st.sidebar:
     disqualification_prob = disqualification_pct / 100.0
 
     st.markdown("---")
-    st.markdown("### 🧠 SAC + CQL Neural Engine")
+    st.markdown("### SAC + CQL Engine")
     st.caption(f"**State Dimension:** {STATE_DIM} (Scale-Invariant Ratios)")
-    st.caption(f"**Action Dimension:** {NUM_ACTIONS} (Discrete: WAIT, DEVIATE, DESTROY)")
+    st.caption(f"**Action Dimension:** {NUM_ACTIONS} (WAIT, DEVIATE, DESTROY)")
     st.caption(f"**Replay Buffer Capacity:** {len(agent.buffer):,} transitions")
     st.caption(f"**Experiences Added:** {agent.buffer.online_size:,}")
 
@@ -425,15 +425,15 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_dashboard, tab_config = st.tabs(["🚚 Decision Dashboard", "⚙️ Client Business Rules"])
+tab_dashboard, tab_config = st.tabs(["Decision Dashboard", "Client Business Rules"])
 
 with tab_dashboard:
     col_state, col_reaction = st.columns([1.08, 0.92], gap="large")
 
     with col_state:
-        st.markdown(f"### 1️⃣ Shipment State Variables (Day {st.session_state.step_day})")
+        st.markdown(f"### Shipment State (Day {st.session_state.step_day})")
 
-        st.markdown("#### 🛣️ Remaining Distance & Origin Baseline")
+        st.markdown("#### Route & Distance")
         dist_remaining_val = st.slider(
             "Remaining Distance to Destination (km)",
             min_value=0.0,
@@ -445,7 +445,7 @@ with tab_dashboard:
         initial_distance = max(float(st.session_state.get("initial_distance_km", 1500.0)), float(dist_remaining_val))
         st.session_state["initial_distance_km"] = initial_distance
 
-        st.markdown("#### 🍎 Cargo Freshness & Reefer Physics")
+        st.markdown("#### Cargo & Reefer Conditions")
         q_c1, q_c2, q_c3 = st.columns(3)
         with q_c1:
             quality_val = st.slider(
@@ -466,7 +466,7 @@ with tab_dashboard:
                 help="Optimal: 85.0-92.0%. <85% causes desiccation; >92% induces condensation & mold.",
             )
 
-        st.markdown("#### 📋 Contract SLA & Carrier Freight Capacity")
+        st.markdown("#### Contract SLA & Load")
         c_c1, c_c2, c_c3 = st.columns(3)
         with c_c1:
             deadline_sla_val = st.number_input(
@@ -494,7 +494,7 @@ with tab_dashboard:
         st.session_state["min_quality_threshold"] = min_quality_thresh_val
         st.session_state["secondary_min_quality"] = float(active_rules.secondary_min_quality)
 
-        st.markdown("#### 🚛 Transport Capability")
+        st.markdown("#### Transport Capability")
         transport_v_val = st.slider(
             "Transport Avg Velocity (km/h)",
             min_value=30.0, max_value=90.0, step=5.0, key="transport_avg_velocity",
@@ -527,11 +527,11 @@ with tab_dashboard:
         btn_col1, btn_col2 = st.columns(2)
         with btn_col1:
             if not st.session_state["is_done"]:
-                st.button("⏩ Advance 1 Day (Step MDP)", on_click=advance_one_step, type="primary", use_container_width=True)
+                st.button("Advance 1 Day", on_click=advance_one_step, type="primary", width='stretch')
             else:
-                st.warning("🏁 Delivery completed or terminated.")
+                st.warning("Delivery completed or terminated.")
         with btn_col2:
-            st.button("🔄 Reset Journey to Start", on_click=reset_simulation, use_container_width=True)
+            st.button("Reset Journey", on_click=reset_simulation, width='stretch')
         st.checkbox("Mark Delivery as Concluded (Done)", key="is_done")
 
     current_state_dict = {
@@ -570,27 +570,17 @@ with tab_dashboard:
     is_autonomous = pred["is_autonomous"]
 
     with col_reaction:
-        st.markdown("### 2️⃣ Agent Policy & Decision Analysis")
+        st.markdown("### Agent Policy & Decision Analysis")
 
         if is_autonomous:
-            st.markdown(
-                f"""
-                <div class="status-badge-auto">
-                    🟢 <strong>AUTONOMOUS DECISION APPROVED ({confidence * 100:.1f}% ≥ {autonomy_threshold_pct}%)</strong><br>
-                    The policy exhibits high certainty. Recommended Action:
-                    <strong>{pred['best_action_name']} ({ACTION_DESCRIPTIONS[pred['best_action_idx']]})</strong>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
             staged_action_idx = pred["best_action_idx"]
             staged_action_label = pred["best_action_name"]
         else:
             st.markdown(
                 f"""
                 <div class="status-badge-alert">
-                    ⚠️ <strong>SUPERVISOR ESCALATION REQUIRED ({confidence * 100:.1f}% &lt; {autonomy_threshold_pct}%)</strong><br>
-                    Confidence below autonomy threshold. The Human Supervisor must review candidates:
+                    <strong>SUPERVISOR ESCALATION REQUIRED ({confidence * 100:.1f}% &lt; {autonomy_threshold_pct}%)</strong><br>
+                    Confidence below autonomy threshold. Select an action below:
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -603,67 +593,74 @@ with tab_dashboard:
             )
             staged_action_label = ACTION_NAMES[staged_action_idx]
 
-            if pred["disqualified"]:
-                st.markdown(f"**❌ Disqualified Options (&lt; {disqualification_pct}%):**")
-                for dq in pred["disqualified"]:
-                    st.markdown(
-                        f"""
-                        <div class="disqualified-card">
-                            🚫 <strong>{dq['name']}</strong> — Prob: {dq['prob'] * 100:.2f}% |
-                            <em>Ruled out by policy ({ACTION_DESCRIPTIONS[dq['idx']]}).</em>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
-
         st.session_state["staged_action_idx"] = staged_action_idx
         st.session_state["staged_action_label"] = staged_action_label
         st.session_state["staged_is_auto"] = is_autonomous
 
-        st.markdown("#### 📊 Action Distribution")
-        chart_actions = [f"{ACTION_NAMES[0]} (Wait)", f"{ACTION_NAMES[1]} (Deviate)", f"{ACTION_NAMES[2]} (Destroy)"]
+        st.markdown("#### Action Distribution")
+        chart_actions = [ACTION_NAMES[i] for i in range(NUM_ACTIONS)]
         prob_chart_data = pd.DataFrame({
             "Action": chart_actions,
             "Probability": [float(pred["probabilities"][ACTION_NAMES[i]]) for i in range(NUM_ACTIONS)],
             "Percentage": [f"{pred['probabilities'][ACTION_NAMES[i]] * 100:.1f}%" for i in range(NUM_ACTIONS)],
         })
 
-        donut_chart = (
-            alt.Chart(prob_chart_data)
-            .mark_arc(innerRadius=54, stroke="#ffffff", strokeWidth=3)
-            .encode(
-                theta=alt.Theta(field="Probability", type="quantitative"),
-                color=alt.Color(
-                    field="Action",
-                    type="nominal",
-                    scale=alt.Scale(domain=chart_actions, range=["#10b981", "#2563eb", "#ef4444"]),
-                    legend=alt.Legend(orient="bottom", title=None, labelColor="#0f172a", labelFont="Inter", labelFontSize=12),
-                ),
-                tooltip=["Action", "Percentage"],
-            )
-            .properties(height=240, background="#ffffff")
+        base = alt.Chart(prob_chart_data).encode(
+            x=alt.X(
+                "Action:N",
+                sort=chart_actions,
+                title=None,
+                axis=alt.Axis(labelAngle=0, labelColor="#0f172a", labelFont="Inter", labelFontSize=12, labelFontWeight="bold", ticks=False, domain=False),
+            ),
+        )
+        bars = base.mark_bar(cornerRadiusTopLeft=6, cornerRadiusTopRight=6, size=48).encode(
+            y=alt.Y("Probability:Q", scale=alt.Scale(domain=[0, 1.15]), axis=None),
+            color=alt.Color(
+                "Action:N",
+                scale=alt.Scale(domain=chart_actions, range=["#10b981", "#2563eb", "#ef4444"]),
+                legend=None,
+            ),
+            tooltip=["Action", "Percentage"],
+        )
+        labels = base.mark_text(dy=-8, fontSize=12, fontWeight="bold", color="#0f172a").encode(
+            y=alt.Y("Probability:Q", scale=alt.Scale(domain=[0, 1.15])),
+            text="Percentage:N",
+        )
+        bar_chart = (
+            (bars + labels)
+            .properties(height=180, background="#ffffff")
             .configure_view(strokeWidth=0, fill="#ffffff")
         )
-        st.altair_chart(donut_chart, theme=None, use_container_width=True)
+        st.altair_chart(bar_chart, theme=None, width='stretch')
 
         if pred.get("expected_eur"):
-            st.markdown("#### 💶 Critic Estimated Margin")
+            st.caption("Critic Estimated Margin")
             q_cols = st.columns(3)
             for col, act_name in zip(q_cols, ("WAIT", "DEVIATE", "DESTROY")):
                 with col:
                     col.metric(
                         act_name,
                         f"{pred['expected_eur'][act_name]:+,.0f} €",
-                        delta=f"Q = {pred['q_values'][act_name]:+.3f}",
-                        delta_color="off",
+                        help=f"RL risk-adjusted Q-value: {pred['q_values'][act_name]:+.3f}",
                     )
+
+        if is_autonomous:
+            st.markdown(
+                f"""
+                <div class="status-badge-auto" style="margin-top: 12px; margin-bottom: 0;">
+                    <strong>AUTONOMOUS DECISION APPROVED ({confidence * 100:.1f}% ≥ {autonomy_threshold_pct}%)</strong><br>
+                    Recommended Action: <strong>{pred['best_action_name']}</strong> — {ACTION_DESCRIPTIONS[pred['best_action_idx']]}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
     if st.session_state["history"]:
         st.markdown("---")
-        st.markdown("### 📜 Journey Flight Log (Step-by-Step History)")
-        st.dataframe(pd.DataFrame(st.session_state["history"]), use_container_width=True, hide_index=True)
+        st.markdown("### Journey Flight Log")
+        st.dataframe(pd.DataFrame(st.session_state["history"]), width='stretch', hide_index=True)
 
-    with st.expander(f"🔍 Inspect Exact {STATE_DIM}-Dimensional Scale-Invariant Tensor Fed into Neural Network"):
+    with st.expander(f"Inspect {STATE_DIM}-Dimensional Scale-Invariant State Vector"):
         s_vec = extract_state_vector(current_state_dict, rules=active_rules)
         feature_specs = [
             ("Month / 12", f"{current_state_dict['month']}"),
@@ -698,10 +695,10 @@ with tab_dashboard:
             }
             for idx, ((label, domain_val), val) in enumerate(zip(feature_specs, s_vec))
         ]
-        st.dataframe(pd.DataFrame(feature_table), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(feature_table), width='stretch', hide_index=True)
 
 with tab_config:
-    st.markdown("### 🏢 Client Business Rules Configuration")
+    st.markdown("### Client Business Rules Configuration")
     st.caption(
         "Select a preset or customize the client's margins, operating costs, penalties, and quality thresholds. "
         "Changes apply immediately to the Decision Dashboard via scale-invariant economic ratios."
@@ -722,7 +719,7 @@ with tab_config:
     cfg_left, cfg_right = st.columns(2, gap="large")
 
     with cfg_left:
-        st.markdown("#### 💶 Freight Revenue (Primary vs. Secondary)")
+        st.markdown("#### Freight Revenue (Primary vs. Secondary)")
         r1, r2 = st.columns(2)
         with r1:
             st.number_input("Primary Margin (€/box)", min_value=0.10, max_value=500.0, step=0.50, key="rule_primary_margin_per_box")
@@ -731,7 +728,7 @@ with tab_config:
             st.number_input("Primary Base Fee (€)", min_value=0.0, max_value=10000.0, step=50.0, key="rule_primary_base_fee")
             st.number_input("Secondary Base Fee (€)", min_value=0.0, max_value=10000.0, step=25.0, key="rule_secondary_base_fee")
 
-        st.markdown("#### 🏷️ Buyer Quality Thresholds (%)")
+        st.markdown("#### Buyer Quality Thresholds (%)")
         q1, q2 = st.columns(2)
         with q1:
             st.number_input("Primary Min Quality (%)", min_value=30.0, max_value=95.0, step=1.0, key="rule_primary_min_quality")
@@ -739,7 +736,7 @@ with tab_config:
             st.number_input("Secondary Min Quality (%)", min_value=5.0, max_value=70.0, step=1.0, key="rule_secondary_min_quality")
 
     with cfg_right:
-        st.markdown("#### ⚠️ Penalties (€/box & Base €)")
+        st.markdown("#### Penalties (€/box & Base €)")
         p1, p2 = st.columns(2)
         with p1:
             st.number_input("Rejection Penalty (€/box)", min_value=0.0, max_value=500.0, step=0.25, key="rule_rejection_penalty_per_box")
@@ -748,7 +745,7 @@ with tab_config:
             st.number_input("Rejection Base Penalty (€)", min_value=0.0, max_value=20000.0, step=50.0, key="rule_rejection_base_penalty")
             st.number_input("SLA Late Base Penalty (€/day)", min_value=0.0, max_value=5000.0, step=10.0, key="rule_sla_late_base_penalty")
 
-        st.markdown("#### 🚛 Action Operating Costs (€/box & Base €)")
+        st.markdown("#### Action Operating Costs (€/box & Base €)")
         c1, c2 = st.columns(2)
         with c1:
             st.number_input("WAIT Daily Cost (€/box/day)", min_value=0.0, max_value=50.0, step=0.01, key="rule_wait_daily_cost_per_box")
@@ -758,10 +755,3 @@ with tab_config:
             st.number_input("WAIT Base Cost (€/day)", min_value=0.0, max_value=2000.0, step=5.0, key="rule_wait_daily_base_cost")
             st.number_input("DEVIATE Base Fee (€)", min_value=0.0, max_value=5000.0, step=20.0, key="rule_deviate_base_fee")
             st.number_input("DESTROY Base Fee (€)", min_value=0.0, max_value=5000.0, step=20.0, key="rule_destroy_base_fee")
-
-    st.markdown("---")
-    st.markdown(f"#### 📊 Live Economic Preview (for Current Load: {qty_boxes_val} boxes)")
-    preview_cols = st.columns(3)
-    preview_cols[0].metric("Primary Freight", f"{econ['primary_freight']:,.2f} €", f"Ratio: {econ['primary_freight_ratio']:.3f}", delta_color="off")
-    preview_cols[1].metric("Secondary Freight", f"{econ['secondary_freight']:,.2f} €", f"Ratio: {econ['secondary_freight_ratio']:.3f}", delta_color="off")
-    preview_cols[2].metric("Rejection Penalty", f"-{econ['rejection_penalty']:,.2f} €", f"Ratio: {econ['rejection_penalty_ratio']:.3f}", delta_color="off")
