@@ -1,38 +1,42 @@
-# Sistema de Decisão em Logística de Cadeia de Frio (Modelo de Margem Operacional Condicionado por Cliente)
+# Supply Chain Advisor AI Agent — Sistema de Decisão em Logística de Cadeia de Frio
 
 ## 1. Visão Geral do Domínio & Económica
 
-Este projeto implementa um sistema de decisão autónomo para logística de cadeia de frio utilizando **Context-Conditioned Discrete Soft Actor-Critic (SAC) + Conservative Q-Learning (CQL)**.
+O **Supply Chain Advisor AI Agent** é um sistema autónomo de apoio à decisão para logística de cadeia de frio baseado em **Context-Conditioned Discrete Soft Actor-Critic (SAC) + Conservative Q-Learning (CQL)**.
 
 ### A Perspetiva Económica da Transportadora (Carrier)
-Ao contrário de formulações baseadas na posse da carga (onde o agente compra e vende mercadoria no atacado), este modelo adota a perspetiva autêntica de uma **Empresa Transportadora Comercial** que opera sob **regras de negócio variáveis por cliente** (`ClientBusinessRules`):
+Ao contrário de formulações baseadas na posse da carga (onde o agente compra e vende mercadoria no atacado), este modelo adota a perspetiva autêntica de uma **Empresa Transportadora Comercial** que opera sob **restrições de negócio variáveis por cliente** (`ClientBusinessRules`):
 1. **A transportadora não é dona da carga**: A transportadora cobra uma tarifa de frete contratual proporcional à capacidade utilizada (`qty_boxes`) e ao contrato do cliente ativo:
    $$\text{freight\_primary} = \text{primary\_base\_fee} + (\text{primary\_margin\_per\_box} \times \text{qty\_boxes})$$
-   *(Perfil `Default`: $300.0 + 3.00 \times \text{qty\_boxes}\text{ €}$; suporta ainda presets como `Fruit Retail` e perfis `Custom` arbitrários sem necessidade de retreino.)*
+   *(Perfil `Default`: $300.0 + 3.00 \times \text{qty\_boxes}\text{ €}$; suporta ainda presets como `Fruit Retail` e perfis `Custom` arbitrários — incluindo margens secundárias superiores às primárias — sem necessidade de retreino.)*
 2. **Cada dia na estrada consome capital ($r_{\text{step}} < 0$)**: Camiões geram despesas operacionais contínuas de gasóleo, esforço do compressor de refrigeração e custos de motorista.
 3. **Liquidação contratual na terminação ($r_{\text{terminal}}$)**:
    - Na entrega bem-sucedida ao comprador primário (`actual_quality >= primary_min_quality`), a transportadora recebe a receita de frete primário (ponderada pela frescura) deduzida de penalizações por atraso (SLA), subtraindo o custo operacional do último dia.
-   - No desvio para comprador secundário (`DEVIATE`, `actual_quality >= secondary_min_quality`), a rota original para e liquida de imediato à tarifa secundária reduzida, deduzindo a taxa única de redirecionamento/intermediação.
+   - No desvio para comprador secundário (`DEVIATE`, `actual_quality >= secondary_min_quality`), a rota original para e liquida de imediato à tarifa do comprador secundário, deduzindo a taxa única de redirecionamento/intermediação.
    - Em caso de rejeição no cais por carga estragada ou excesso do horizonte de 15 dias, perde 100% do frete e suporta a penalização contratual de rejeição/descarte do cliente, subtraindo o custo operacional/redirecionamento do último dia.
    - No abate de emergência (`DESTROY`), a transportadora paga a taxa de descarte do cliente: $-(\text{destroy\_base\_fee} + \text{destroy\_fee\_per\_box} \times \text{qty\_boxes})\text{ €}$.
 
 ### As 3 Ações Operacionais Discretas
 * **`0: WAIT` (ESPERAR / Condução Padrão)**: Avançar pela rota planeada sob protocolos operacionais normais.
-* **`1: DEVIATE` (DESVIAR / Comprador Secundário)**: Parar a rota original e redirecionar a carga para um comprador secundário com limiar mínimo de qualidade reduzido (por defeito $\ge 20\%$), tarifa de frete com desconto e taxa única de redirecionamento/intermediação.
+* **`1: DEVIATE` (DESVIAR / Comprador Secundário)**: Parar a rota original e redirecionar a carga para um comprador secundário com o respetivo limiar de qualidade (por defeito $\ge 20\%$), tarifa de frete configurada e taxa única de redirecionamento/intermediação.
 * **`2: DESTROY` (DESTRUIR / Abate de Emergência)**: Terminar o trânsito de imediato e enviar a carga degradada para descarte certificado.
 
 ### Arquitetura de Aprendizagem por Reforço em Duas Fases
-1. **Fase 1: RL Offline / Batch (`train_offline.py`)**: Treina a política $\pi_\theta(a|s)$ e os Twin Critics $Q_\phi(s, a)$ num conjunto histórico de 1.500 entregas com regras de cliente aleatorizadas utilizando **Discrete SAC + CQL** para prevenir sobrestimações fora de distribuição.
-2. **Fase 2: Simulação Online em Gémeo Digital (`train_online/start_train_online.py`)**: Ajuste fino contínuo no ambiente digital (`DeliveryEnvironment`) com exploração por máxima entropia do SAC.
+* **Redes Neuronais (`sac_cql/actor.py`, `sac_cql/critic.py`)**: MLPs de 3 camadas (192 neurónios por camada) com `LayerNorm` e `SiLU` para estabilidade numérica e prevenção de sobreajuste sob regimes económicos extremos.
+* **Aleatorização Universal em 5 Regimes (`domain.py`)**: Na geração de dados e simulação online, `sample_random_client_rules` cobre: (1) presets (`Default`, `Fruit Retail`), (2) tarifas comerciais padrão, (3) margens secundárias competitivas/invertidas (superiores à primária), (4) regimes de stress (custo `WAIT` elevado, taxa `DEVIATE` elevada, taxa `DESTROY` superior à rejeição, penalização de rejeição nula, penalização SLA elevada, limiares de qualidade extremos ou invertidos), e (5) amostragem independente nos 7 rácios económicos.
+1. **Fase 1: RL Offline / Batch (`train_offline.py`)**: Pré-treina a política $\pi_\theta(a|s)$ e os Twin Critics $Q_\phi(s, a)$ até 40 épocas (8 de warmup do crítico, batch 256, `AdamW` com `weight_decay = 1e-4`, `CosineAnnealingLR`, `CQL_ALPHA = 0.015`, `TARGET_ENTROPY_RATIO = 0.22`, $\gamma = 0.97$, *early stopping* por `val_loss` com paciência 8, e alvo de Bellman sem viés de entropia de sobrevivência) em 12.000 entregas aleatorizadas (`data/dataset_deliveries_batch.csv`).
+2. **Fase 2: Simulação Online em Gémeo Digital (`train_online/start_train_online.py`)**: Ajuste fino contínuo durante 10.000 episódios em `DeliveryEnvironment` com restrições de negócio aleatorizadas (`CQL_ALPHA = 0.0`, `TARGET_ENTROPY_RATIO = 0.15`) e exploração por máxima entropia do SAC combinada com piso $\varepsilon$-greedy decrescente ($0.15 \to 0.02$).
 
 ---
 
 ## 2. Formulação Matemática do MDP: $\mathcal{M} = \langle \mathcal{S}, \mathcal{A}, \mathcal{P}, \mathcal{R}, \gamma \rangle$
 
-### 2.1 Espaço de Estados ($\mathcal{S}$) — Vetor de 22 Dimensões Invariante à Escala
-O vetor de observação $s_t \in \mathbb{R}^{22}$ combina o estado operacional/térmico com **7 rácios económicos adimensionais do cliente**, normalizados pela escala monetária do episódio $S_{\text{ep}}$:
+### 2.1 Espaço de Estados ($\mathcal{S}$) — Vetor de 26 Dimensões Invariante à Escala
+O vetor de observação $s_t \in \mathbb{R}^{26}$ combina o estado operacional/térmico com **7 rácios económicos adimensionais do cliente**, normalizados pela escala monetária do episódio $S_{\text{ep}}$, e **4 projeções determinísticas sem fuga de informação de margem de qualidade e retorno**:
 
-$$S_{\text{ep}} = \max\left(\text{freight\_primary},\; \text{freight\_secondary},\; \text{rejection\_penalty},\; 100.0\right)$$
+$$S_{\text{ep}} = \max\left(\text{primary\_freight},\; \text{secondary\_freight},\; \text{rejection\_penalty},\; \text{destroy\_fee},\; \text{deviate\_fee},\; \text{wait\_daily\_cost},\; \text{sla\_daily\_penalty},\; 100.0\right)$$
+
+Ao incluir todas as 7 magnitudes económicas em $S_{\text{ep}}$, todos os 7 rácios ficam garantidamente contidos em $[0.0, 1.0]$ sem saturação (*clipping*), para quaisquer restrições não negativas definidas pelo utilizador.
 
 | Índice | Nome da Feature | Tipo | Normalização / Clip | Intervalo Típico / Unidades | Descrição & Função no MDP |
 |:---:|:---|:---:|:---:|:---:|:---|
@@ -58,6 +62,10 @@ $$S_{\text{ep}} = \max\left(\text{freight\_primary},\; \text{freight\_secondary}
 | **19** | `wait_daily_cost_ratio` | Contínuo | $/ S_{\text{ep}}$, `[0, 2]` | Adimensional | Escala relativa do custo operacional diário de condução. |
 | **20** | `deviate_fee_ratio` | Contínuo | $/ S_{\text{ep}}$, `[0, 2]` | Adimensional | Escala relativa da taxa única de desvio/intermediação. |
 | **21** | `sla_daily_penalty_ratio` | Contínuo | $/ S_{\text{ep}}$, `[0, 2]` | Adimensional | Escala relativa da penalização diária por atraso no SLA. |
+| **22** | `primary_quality_margin` | Contínuo | `/ 100.0`, `[-1, 1]` | Adimensional | Margem projetada de frescura à chegada face a `min_quality_threshold`. |
+| **23** | `secondary_quality_margin` | Contínuo | `/ 100.0`, `[-1, 1]` | Adimensional | Margem de qualidade no passo seguinte face a `secondary_min_quality`. |
+| **24** | `projected_wait_ratio` | Contínuo | $/ S_{\text{ep}}$, `[-2, 1]` | Adimensional | Retorno determinístico projetado para `WAIT` sob as restrições ativas. |
+| **25** | `projected_deviate_ratio` | Contínuo | $/ S_{\text{ep}}$, `[-2, 1]` | Adimensional | Retorno determinístico projetado para `DEVIATE` sob as restrições ativas. |
 
 ---
 
@@ -111,7 +119,8 @@ def compute_reward(
     r = _resolve_rules(rules)
     qty_boxes = float(next_state.get("qty_boxes", state.get("qty_boxes", 500.0)))
     econ = compute_episode_economics(qty_boxes, r)
-    episode_scale = max(float(state.get("episode_scale", next_state.get("episode_scale", econ["episode_scale"]))), MIN_EPISODE_SCALE)
+    episode_scale = float(state.get("episode_scale", next_state.get("episode_scale", econ["episode_scale"])))
+    episode_scale = max(episode_scale, MIN_EPISODE_SCALE)
 
     cost = compute_direct_cost(action, state, rules=r)
     action_idx = int(action)
@@ -129,11 +138,11 @@ def compute_reward(
 ## 4. Guia de Execução
 
 ### Passo 1: Regenerar Dataset Offline
-Regenerar as 1.500 trajetórias com aleatorização de regras de cliente no espaço de estados 22-D:
+Gerar as 12.000 trajetórias com aleatorização universal de restrições de negócio no espaço de estados 26-D:
 ```powershell
 py generate_new_dataset.py
 ```
-* Ficheiro gerado: `data/dataset_1500_deliveries_batch.csv`.
+* Ficheiro gerado: `data/dataset_deliveries_batch.csv`.
 
 ### Passo 2: Treino Offline Fase 1 (Discrete SAC + CQL)
 ```powershell
@@ -146,7 +155,7 @@ py train_offline.py
 ```powershell
 py train_online/start_train_online.py
 ```
-* Exploração estocástica pura orientada pela entropia da política SAC ($a \sim \pi_\theta(\cdot|s)$).
+* Exploração por entropia máxima da política SAC ($a \sim \pi_\theta(\cdot|s)$) com piso $\varepsilon$-greedy decrescente.
 * Checkpoints: `checkpoints/online_best_actor.pt`, `checkpoints/online_best_critic.pt`, `checkpoints/online_replay_buffer.pt`.
 * Gráfico de treino: `plots/online_training_curves.png`.
 
@@ -163,9 +172,9 @@ py evaluate_baselines.py
 streamlit run app.py
 ```
 Funcionalidades:
-* Simulador em tempo real do estado 22-D invariante à escala (distância, velocidade, qualidade, temperatura, humidade, SLA e caixas).
+* Simulador em tempo real do estado 26-D invariante à escala (distância, velocidade, qualidade, temperatura, humidade, SLA e caixas).
 * Aprovação autónoma ($\max_a \pi(a|s) \ge \tau$) vs. escalonamento para Supervisor Humano com filtragem de ações desqualificadas ($\pi(a|s) < \varepsilon$).
-* Separador **Client Business Rules** com presets (`Default`, `Fruit Retail`) e configuração `Custom` em tempo real.
+* Separador **Client Business Constraints** com templates (`Default`, `Fruit Retail`) e perfil `Custom`. Todos os campos são editáveis: ao alterar qualquer restrição de um preset, o perfil muda automaticamente para `Custom`, e ao voltar a selecionar um preset, os valores padrão desse template são repostos.
 * Histórico passo-a-passo da viagem com impacto económico em Euros (€).
 
 #### B. Demo de Mapa de Frota (`map_demo.py`) — Monitor Geoespacial de Rotas
@@ -173,7 +182,6 @@ Funcionalidades:
 streamlit run map_demo.py
 ```
 Funcionalidades:
-* Mapa interativo PyDeck com mapa base Carto e geometria rodoviária real via OSRM para 4 corredores europeus (`TRK-01` Lisboa → Paris, `TRK-02` Almería → Roterdão, `TRK-03` Porto → Milão, `TRK-04` Braga → Varsóvia).
-* Controlos de reprodução (`Play` / `Pause`, `Step Day`, `Reset`) e injeção de falhas em 1 clique (`Breakdown`, `Drift`, `Delay`, `Restore`).
-* Pausa automática em alertas, pré-visualização da rota de desvio para o hub secundário, probabilidades e previsões de lucro da IA e registo de eventos por rota.
-* Separador **Client Profile** para alternar presets ou ajustar margens, penalizações, custos operacionais e limiares de qualidade em tempo real.
+* Mapa interativo PyDeck com mapa base Carto e geometria rodoviária real via OSRM para 4 episódios estáticos europeus (`TRK-01` Lisboa → Paris `WAIT`, `TRK-02` Almería → Roterdão `DEVIATE`, `TRK-03` Porto → Milão `DESTROY`, `TRK-04` Braga → Varsóvia `HITL`).
+* Controlos de reprodução (`Play` / `Pause`, `Step`, `Reset`), botões de decisão (`WAIT`, `DEVIATE`, `DESTROY`) e barra lateral para velocidade e limiar de autonomia ($\tau$).
+* Pausa automática em alertas, pré-visualização da rota de desvio para a unidade industrial secundária, cartões hover com probabilidades da IA e previsões de margem do Crítico em Euros (€), e tabela **Journey Log** ao vivo por rota abaixo do mapa.

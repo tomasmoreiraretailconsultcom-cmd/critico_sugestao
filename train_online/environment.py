@@ -1,7 +1,7 @@
 """
 Cold-Chain Logistics Digital Twin MDP Environment (Phase 2).
 Simulates cargo transit with thermal/humidity physics, road disruptions,
-variable per-client business rules, and scale-invariant SLA settlement.
+variable per-client business constraints, and scale-invariant SLA settlement.
 """
 
 from typing import Any, Dict, Optional, Tuple
@@ -22,6 +22,7 @@ from domain import (
     SECONDARY_ROUTE_DIST_MIN_KM,
     THERMAL_DRIFT_PROB,
     ClientBusinessRules,
+    compute_action_projections,
     compute_decay_rate,
     compute_derived_features,
     compute_episode_economics,
@@ -34,7 +35,7 @@ from domain import (
 
 
 class DeliveryEnvironment:
-    """Lightweight Cold-Chain Logistics Digital Twin with variable client business rules."""
+    """Lightweight Cold-Chain Logistics Digital Twin with variable client business constraints."""
 
     def __init__(
         self,
@@ -60,7 +61,7 @@ class DeliveryEnvironment:
         return round(float(self.rng.uniform(low, high)), decimals)
 
     def set_client_rules(self, rules: ClientBusinessRules) -> Dict[str, Any]:
-        """Updates active client business rules live and refreshes economic state features."""
+        """Updates active client business constraints live and refreshes economic state features."""
         self.default_rules = rules
         self.active_rules = rules
         if self.current_state:
@@ -163,25 +164,34 @@ class DeliveryEnvironment:
         temp = self._sample_uniform(NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX)
         humidity = self._sample_uniform(NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX)
 
-        if self.rng.random() >= 0.35:
+        if self.rng.random() >= 0.40:
             dist = self._sample_uniform(800.0, 2200.0)
             sla = int(np.clip(round(dist / daily_cap) + self.rng.integers(1, 4), 3, 12))
             quality = self._sample_uniform(94.0, 99.5)
         else:
-            case = self.rng.choice(["near_destination", "thermal_hygro_shock", "dead_cargo", "sla_distress", "wide_sla"])
+            pri_q = float(self.active_rules.primary_min_quality)
+            sec_q = float(self.active_rules.secondary_min_quality)
+            case = self.rng.choice(["near_destination", "thermal_hygro_shock", "dead_cargo", "sla_distress", "wide_sla", "borderline_quality"])
             if case == "near_destination":
-                dist, sla, quality = self._sample_uniform(0.0, 150.0), int(self.rng.integers(1, 5)), self._sample_uniform(15.0, 95.0)
+                dist, sla, quality = self._sample_uniform(0.0, 150.0), int(self.rng.integers(1, 5)), self._sample_uniform(0.0, 100.0)
             elif case == "thermal_hygro_shock":
-                dist, sla, quality = self._sample_uniform(600.0, 1800.0), int(self.rng.integers(3, 8)), self._sample_uniform(40.0, 85.0)
+                dist, sla, quality = self._sample_uniform(600.0, 1800.0), int(self.rng.integers(3, 8)), self._sample_uniform(max(10.0, sec_q - 5.0), 92.0)
                 temp = float(self.rng.choice([self.rng.uniform(-5.0, -0.5), self.rng.uniform(22.0, 40.0)]))
                 humidity = float(self.rng.choice([self.rng.uniform(15.0, 50.0), self.rng.uniform(94.0, 100.0)]))
             elif case == "dead_cargo":
                 dist, sla = self._sample_uniform(400.0, 1500.0), int(self.rng.integers(3, 8))
-                temp, humidity, quality = self._sample_uniform(22.0, 36.0), self._sample_uniform(80.0, 98.0), self._sample_uniform(0.0, 22.0)
+                temp, humidity, quality = self._sample_uniform(22.0, 36.0), self._sample_uniform(80.0, 98.0), self._sample_uniform(0.0, max(15.0, sec_q + 8.0))
             elif case == "sla_distress":
-                dist, sla, quality = self._sample_uniform(1400.0, 2200.0), int(self.rng.integers(1, 3)), self._sample_uniform(85.0, 98.0)
+                dist, sla, quality = self._sample_uniform(1400.0, 2200.0), int(self.rng.integers(1, 3)), self._sample_uniform(80.0, 98.0)
+            elif case == "borderline_quality":
+                dist = self._sample_uniform(300.0, 1800.0)
+                sla = int(np.clip(round(dist / daily_cap) + self.rng.integers(0, 3), 2, 12))
+                anchor = float(self.rng.choice([pri_q, sec_q]))
+                quality = float(np.clip(anchor + self.rng.uniform(-12.0, 12.0), 0.0, 99.0))
+                if self.rng.random() < 0.40:
+                    temp = self._sample_uniform(3.8, 14.0)
             else:
-                dist, sla, quality = self._sample_uniform(400.0, 900.0), int(self.rng.integers(10, 15)), self._sample_uniform(90.0, 99.0)
+                dist, sla, quality = self._sample_uniform(400.0, 900.0), int(self.rng.integers(10, 15)), self._sample_uniform(85.0, 99.0)
 
         return {
             "initial_distance_km": dist,
@@ -319,7 +329,7 @@ class DeliveryEnvironment:
         }
 
     def _update_derived_features(self) -> None:
-        """Recalculates dynamic SLA slack and lookahead arrival quality."""
+        """Recalculates dynamic SLA slack, lookahead arrival quality, and constraint projections."""
         s = self.current_state
         timeoff, lookahead = compute_derived_features(
             distance_remaining_km=s["distance_remaining_km"],
@@ -332,3 +342,21 @@ class DeliveryEnvironment:
         )
         s["timeoff_sla_days"] = timeoff
         s["estimated_arrival_quality"] = lookahead
+        proj = compute_action_projections(
+            distance_remaining_km=s["distance_remaining_km"],
+            transport_avg_velocity=s["transport_avg_velocity"],
+            deadline_sla_days=s["deadline_sla_days"],
+            days_in_transit=s["days_in_transit"],
+            temperature=s["temperature"],
+            humidity=s["humidity"],
+            actual_quality=s["actual_quality"],
+            min_quality_threshold=s["min_quality_threshold"],
+            secondary_min_quality=s["secondary_min_quality"],
+            primary_freight_ratio=s["primary_freight_ratio"],
+            secondary_freight_ratio=s["secondary_freight_ratio"],
+            rejection_penalty_ratio=s["rejection_penalty_ratio"],
+            wait_daily_cost_ratio=s["wait_daily_cost_ratio"],
+            deviate_fee_ratio=s["deviate_fee_ratio"],
+            sla_daily_penalty_ratio=s["sla_daily_penalty_ratio"],
+        )
+        s.update(proj)

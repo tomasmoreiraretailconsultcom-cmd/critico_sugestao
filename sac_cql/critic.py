@@ -11,16 +11,13 @@ import torch.nn as nn
 class DiscreteCritic(nn.Module):
     """Q-network outputting Q(s, a) for all discrete actions simultaneously."""
 
-    def __init__(self, state_dim: int = 22, num_actions: int = 3):
+    def __init__(self, state_dim: int = 26, num_actions: int = 3):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(state_dim, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, num_actions),
+            nn.Linear(state_dim, 192), nn.LayerNorm(192), nn.SiLU(),
+            nn.Linear(192, 192), nn.LayerNorm(192), nn.SiLU(),
+            nn.Linear(192, 192), nn.LayerNorm(192), nn.SiLU(),
+            nn.Linear(192, num_actions),
         )
 
     def forward(self, states: torch.Tensor) -> torch.Tensor:
@@ -35,7 +32,7 @@ class DiscreteCritic(nn.Module):
 class TwinCritic(nn.Module):
     """Twin critics (Q1, Q2) to mitigate overestimation bias via min(Q1, Q2)."""
 
-    def __init__(self, state_dim: int = 22, num_actions: int = 3):
+    def __init__(self, state_dim: int = 26, num_actions: int = 3):
         super().__init__()
         self.q1 = DiscreteCritic(state_dim, num_actions)
         self.q2 = DiscreteCritic(state_dim, num_actions)

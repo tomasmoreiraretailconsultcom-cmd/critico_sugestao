@@ -2,8 +2,8 @@
 Discrete SAC + CQL loss computation.
 
 Math:
-  Bellman target:
-    V(s') = sum_a pi(a|s') * [min_i Q_tgt_i(s', a) - alpha * log pi(a|s')]
+  Bellman target (unbiased expected return for variable-horizon actions):
+    V(s') = sum_a pi(a|s') * min_i Q_tgt_i(s', a)
     y = r + gamma * (1 - d) * V(s')
     L_critic = Huber(Q1(s, a), y) + Huber(Q2(s, a), y) + L_cql
 
@@ -47,7 +47,7 @@ class DiscreteSACCQLLoss:
         with torch.no_grad():
             next_out = self.actor(batch.next_states)
             q1_tgt, q2_tgt = self.target_critic.net(batch.next_states)
-            next_v = (next_out.probs * (torch.min(q1_tgt, q2_tgt) - self.entropy_tuner.alpha * next_out.log_probs)).sum(dim=-1)
+            next_v = (next_out.probs * torch.min(q1_tgt, q2_tgt)).sum(dim=-1)
             target_q = batch.rewards + self.gamma * (1.0 - batch.dones) * next_v
 
         q1_pred, q2_pred = self.critic.q_values(batch.states, batch.actions)

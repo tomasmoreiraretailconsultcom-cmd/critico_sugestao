@@ -69,7 +69,7 @@ class OnlineRLAgent:
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=learning_rate_critic)
         self.alpha_opt = torch.optim.Adam([self.entropy_tuner.log_alpha], lr=learning_rate_alpha)
 
-        self.buffer = ReplayBuffer(state_dim=STATE_DIM, capacity=100_000, device=self.device)
+        self.buffer = ReplayBuffer(state_dim=STATE_DIM, capacity=150_000, device=self.device)
         self.load_checkpoints(actor_filename, critic_filename, buffer_filename)
 
         self.online_training_steps = 0
@@ -245,14 +245,14 @@ class OnlineRLAgent:
 
     def evaluate_test_set(
         self,
-        test_csv_path: str = "data/dataset_1500_deliveries_batch.csv",
+        test_csv_path: str = "data/dataset_deliveries_batch.csv",
         certainty_threshold: float = 0.75,
         max_samples: int = 300,
     ) -> Dict[str, Any]:
         """Evaluates policy accuracy and autonomy ratio against a reference CSV dataset."""
         resolved_path = test_csv_path if os.path.isabs(test_csv_path) else os.path.join(ROOT_DIR, test_csv_path)
         if not os.path.exists(resolved_path):
-            resolved_path = os.path.join(ROOT_DIR, "data", "dataset_1500_deliveries_batch.csv")
+            resolved_path = os.path.join(ROOT_DIR, "data", "dataset_deliveries_batch.csv")
             if not os.path.exists(resolved_path):
                 return {"error": f"Evaluation dataset not found at: {resolved_path}"}
 

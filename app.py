@@ -1,9 +1,10 @@
 """
-Critical Agent: Cold-Chain Logistics Decision Dashboard.
+Supply Chain Advisor AI Agent: Cold-Chain Logistics Decision Dashboard.
 Interactive Human-in-the-Loop Simulator with Context-Conditioned Discrete SAC + CQL.
-Supports variable per-client business rules with scale-invariant economic ratios.
+Supports variable per-client business constraints with scale-invariant economic ratios.
 """
 
+import html
 import os
 from typing import Any, Callable, Dict, List
 
@@ -24,6 +25,8 @@ from domain import (
     REPLAY_BUFFER_FILENAME,
     STATE_DIM,
     ClientBusinessRules,
+    compute_action_projections,
+    compute_decision_cost_breakdown,
     compute_derived_features,
     compute_episode_economics,
     extract_state_vector,
@@ -32,7 +35,7 @@ from train_online.environment import DeliveryEnvironment
 from train_online.train_online_class import OnlineRLAgent
 
 st.set_page_config(
-    page_title="Critical Agent — Decision Dashboard",
+    page_title="Supply Chain Advisor AI Agent — Decision Dashboard",
     page_icon="🚚",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -124,11 +127,99 @@ button[kind="primary"]:hover {
     background-color: #c2410c !important;
     border-color: #c2410c !important;
 }
+.cost-card-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    margin: 6px 0 10px 0;
+}
+.cost-card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-left: 4px solid #cbd5e1;
+    border-radius: 10px;
+    padding: 10px 13px;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+.cost-card-selected {
+    background: #fffaf5;
+    border-color: #fed7aa;
+    border-left: 4px solid #ea580c;
+    box-shadow: 0 3px 10px rgba(234, 88, 12, 0.10);
+}
+.cost-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+.cost-badge-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.cost-act-pill {
+    font-family: 'Outfit', sans-serif;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 9px;
+    border-radius: 999px;
+}
+.pill-wait { background: #dcfce7; color: #166534 !important; }
+.pill-deviate { background: #dbeafe; color: #1d4ed8 !important; }
+.pill-destroy { background: #fee2e2; color: #b91c1c !important; }
+.cost-tag {
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    text-transform: uppercase;
+}
+.tag-best { background: #ecfdf5; border: 1px solid #a7f3d0; color: #047857 !important; }
+.cost-net {
+    font-family: 'Outfit', sans-serif;
+    font-size: 1.08rem;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.cost-net-pos { color: #15803d !important; }
+.cost-net-neg { color: #dc2626 !important; }
+.cost-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin-bottom: 0;
+}
+.cost-card-selected .cost-metrics-grid { background: #ffffff; }
+.cost-metric-label {
+    font-size: 0.66rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #64748b !important;
+}
+.cost-metric-val {
+    font-size: 0.88rem;
+    font-weight: 700;
+    margin-top: 2px;
+}
+.val-direct { color: #334155 !important; }
+.val-penalty { color: #dc2626 !important; }
+.val-rev { color: #15803d !important; }
+.val-muted { color: #94a3b8 !important; }
 </style>
 """, unsafe_allow_html=True)
 
 
-@st.cache_resource(show_spinner="Loading Critical Agent SAC+CQL Engine...")
+@st.cache_resource(show_spinner="Loading Supply Chain Advisor AI Agent (SAC+CQL Engine)...")
 def load_agent() -> OnlineRLAgent:
     online_actor = f"online_{BEST_ACTOR_FILENAME}"
     online_critic = f"online_{BEST_CRITIC_FILENAME}"
@@ -140,11 +231,11 @@ def load_agent() -> OnlineRLAgent:
         actor_filename=actor_file,
         critic_filename=critic_file,
         buffer_filename=buffer_file,
-        cql_alpha=0.10,
-        learning_rate_actor=3e-5,
-        learning_rate_critic=1e-4,
+        cql_alpha=0.0,
+        learning_rate_actor=1e-4,
+        learning_rate_critic=3e-4,
         learning_rate_alpha=1e-4,
-        target_entropy_ratio=0.25,
+        target_entropy_ratio=0.15,
     )
 
 
@@ -203,6 +294,70 @@ def _on_preset_change() -> None:
     selected = st.session_state.get("client_preset", "Default")
     if selected in CLIENT_PRESETS:
         _apply_preset_to_session(selected)
+
+
+def _on_rule_edit() -> None:
+    selected = st.session_state.get("client_preset", "Default")
+    preset = CLIENT_PRESETS.get(selected)
+    if preset is None:
+        return
+    if any(
+        not np.isclose(
+            float(st.session_state[f"rule_{field}"]),
+            float(getattr(preset, field)),
+            rtol=0.0,
+            atol=1e-6,
+        )
+        for field in RULE_FIELDS
+    ):
+        st.session_state["client_preset"] = "Custom"
+
+
+def _fmt_penalty_eur(val: float) -> str:
+    return "0 €" if val <= 0 else f"-{val:,.0f} €"
+
+
+def _render_decision_cost_summary(
+    cost_breakdown: List[Dict[str, Any]],
+    staged_action_idx: int,
+) -> None:
+    """Renders color-coded per-action Euro cost, penalty exposure, and net impact cards."""
+    st.markdown("#### Supervisor Decision Cost Summary")
+
+    card_html_parts: List[str] = ['<div class="cost-card-stack">']
+    for row in cost_breakdown:
+        is_selected = row["action_idx"] == staged_action_idx
+
+        act_key = row["action_name"].lower()
+        card_cls = "cost-card cost-card-selected" if is_selected else "cost-card"
+        pill_cls = f"cost-act-pill pill-{act_key}"
+        net_cls = "cost-net cost-net-pos" if row["projected_net_eur"] >= 0 else "cost-net cost-net-neg"
+
+        tags: List[str] = [f'<div class="{pill_cls}">{html.escape(row["action_name"])}</div>']
+        if row["opportunity_cost_eur"] == 0:
+            tags.append('<div class="cost-tag tag-best">Best Margin</div>')
+
+        pen_val = _fmt_penalty_eur(row["penalty_cost_eur"])
+        pen_cls = "cost-metric-val val-penalty" if row["penalty_cost_eur"] > 0 else "cost-metric-val val-muted"
+        rev_val = f"+{row['expected_revenue_eur']:,.0f} €" if row["expected_revenue_eur"] > 0 else "0 €"
+        rev_cls = "cost-metric-val val-rev" if row["expected_revenue_eur"] > 0 else "cost-metric-val val-muted"
+
+        card_html_parts.append(
+            f'<div class="{card_cls}">'
+            f'<div class="cost-card-header">'
+            f'<div class="cost-badge-row">{"".join(tags)}</div>'
+            f'<div class="{net_cls}">{row["projected_net_eur"]:+,.0f} €</div>'
+            f'</div>'
+            f'<div class="cost-metrics-grid">'
+            f'<div><div class="cost-metric-label">Direct Cost</div><div class="cost-metric-val val-direct">-{row["direct_cost_eur"]:,.0f} €</div></div>'
+            f'<div><div class="cost-metric-label">Penalty / Risk</div><div class="{pen_cls}">{pen_val}</div></div>'
+            f'<div><div class="cost-metric-label">Est. Revenue</div><div class="{rev_cls}">{rev_val}</div></div>'
+            f'</div>'
+            f'</div>'
+        )
+
+    card_html_parts.append("</div>")
+    st.markdown("".join(card_html_parts), unsafe_allow_html=True)
 
 
 if "client_preset" not in st.session_state:
@@ -378,7 +533,7 @@ with st.sidebar:
     st.caption(f"**Primary Margin:** {active_rules.primary_base_fee:,.0f} € + {active_rules.primary_margin_per_box:.2f} €/box")
     st.caption(f"**Secondary Margin:** {active_rules.secondary_base_fee:,.0f} € + {active_rules.secondary_margin_per_box:.2f} €/box")
     st.caption(f"**Quality Floors:** Primary ≥ {active_rules.primary_min_quality:.0f}% | Secondary ≥ {active_rules.secondary_min_quality:.0f}%")
-    st.caption("Edit client rules in the **Client Business Rules** tab.")
+    st.caption("Edit client constraints in the **Client Business Constraints** tab.")
 
     st.markdown("---")
     st.markdown("### Decision Boundaries")
@@ -416,16 +571,15 @@ with st.sidebar:
 st.markdown(
     f"""
     <div class="main-header">
-        <h1>Critical Agent — Decision Dashboard</h1>
-        <p>Context-Conditioned Gross Margin MDP | Client: <strong>{active_rules.name}</strong> |
-           Journey Step: <strong>Day {st.session_state.step_day}</strong> |
-           Autonomy Boundary: <strong>Confidence ≥ {autonomy_threshold_pct}%</strong></p>
+        <h1>Supply Chain Advisor AI Agent — Decision Dashboard</h1>
+        <p>Client: <strong>{active_rules.name}</strong> |
+           Journey Step: <strong>Day {st.session_state.step_day}</strong></p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-tab_dashboard, tab_config = st.tabs(["Decision Dashboard", "Client Business Rules"])
+tab_dashboard, tab_config = st.tabs(["Decision Dashboard", "Client Business Constraints"])
 
 with tab_dashboard:
     col_state, col_reaction = st.columns([1.08, 0.92], gap="large")
@@ -534,6 +688,24 @@ with tab_dashboard:
             st.button("Reset Journey", on_click=reset_simulation, width='stretch')
         st.checkbox("Mark Delivery as Concluded (Done)", key="is_done")
 
+    projections = compute_action_projections(
+        distance_remaining_km=dist_remaining_val,
+        transport_avg_velocity=transport_v_val,
+        deadline_sla_days=deadline_sla_val,
+        days_in_transit=days_in_transit_val,
+        temperature=temp_val,
+        humidity=humidity_val,
+        actual_quality=quality_val,
+        min_quality_threshold=min_quality_thresh_val,
+        secondary_min_quality=active_rules.secondary_min_quality,
+        primary_freight_ratio=econ["primary_freight_ratio"],
+        secondary_freight_ratio=econ["secondary_freight_ratio"],
+        rejection_penalty_ratio=econ["rejection_penalty_ratio"],
+        wait_daily_cost_ratio=econ["wait_daily_cost_ratio"],
+        deviate_fee_ratio=econ["deviate_fee_ratio"],
+        sla_daily_penalty_ratio=econ["sla_daily_penalty_ratio"],
+    )
+
     current_state_dict = {
         "month": int(st.session_state.get("month", 6)),
         "day": int(st.session_state.get("day", 15)),
@@ -559,6 +731,10 @@ with tab_dashboard:
         "wait_daily_cost_ratio": float(econ["wait_daily_cost_ratio"]),
         "deviate_fee_ratio": float(econ["deviate_fee_ratio"]),
         "sla_daily_penalty_ratio": float(econ["sla_daily_penalty_ratio"]),
+        "primary_quality_margin": float(projections["primary_quality_margin"]),
+        "secondary_quality_margin": float(projections["secondary_quality_margin"]),
+        "projected_wait_ratio": float(projections["projected_wait_ratio"]),
+        "projected_deviate_ratio": float(projections["projected_deviate_ratio"]),
     }
 
     pred = agent.predict(
@@ -592,6 +768,13 @@ with tab_dashboard:
                 key=f"sup_radio_{st.session_state.step_day}",
             )
             staged_action_label = ACTION_NAMES[staged_action_idx]
+            cost_breakdown = compute_decision_cost_breakdown(
+                current_state_dict,
+                rules=active_rules,
+                expected_eur=pred.get("expected_eur"),
+                probabilities=pred.get("probabilities"),
+            )
+            _render_decision_cost_summary(cost_breakdown, staged_action_idx)
 
         st.session_state["staged_action_idx"] = staged_action_idx
         st.session_state["staged_action_label"] = staged_action_label
@@ -685,6 +868,10 @@ with tab_dashboard:
             ("WAIT Daily Cost / S_ep", f"{econ['wait_daily_cost']:,.2f} €/day"),
             ("DEVIATE Reroute Fee / S_ep", f"{econ['deviate_fee']:,.2f} €"),
             ("SLA Daily Penalty / S_ep", f"{econ['sla_daily_penalty']:,.2f} €/day"),
+            ("Primary Quality Margin / 100", f"{lookahead_quality - min_quality_thresh_val:+.1f} %"),
+            ("Secondary Quality Margin / 100", f"{projections['secondary_quality_margin'] * 100.0:+.1f} %"),
+            ("Projected WAIT Margin / S_ep", f"{projections['projected_wait_ratio'] * econ['episode_scale']:+,.2f} €"),
+            ("Projected DEVIATE Margin / S_ep", f"{projections['projected_deviate_ratio'] * econ['episode_scale']:+,.2f} €"),
         ]
         feature_table = [
             {
@@ -698,10 +885,11 @@ with tab_dashboard:
         st.dataframe(pd.DataFrame(feature_table), width='stretch', hide_index=True)
 
 with tab_config:
-    st.markdown("### Client Business Rules Configuration")
+    st.markdown("### Client Business Constraints Configuration")
     st.caption(
-        "Select a preset or customize the client's margins, operating costs, penalties, and quality thresholds. "
-        "Changes apply immediately to the Decision Dashboard via scale-invariant economic ratios."
+        "Select a preset template or customize the client's margins, operating costs, penalties, and quality thresholds. "
+        "All fields remain editable: modifying any constraint automatically switches the profile to **Custom**, "
+        "while re-selecting a preset restores its template defaults. Changes apply immediately via scale-invariant economic ratios."
     )
 
     preset_col, _ = st.columns([1, 2])
@@ -712,7 +900,7 @@ with tab_config:
             options=preset_options,
             key="client_preset",
             on_change=_on_preset_change,
-            help="Load a pre-configured client profile or select Custom to tune values manually.",
+            help="Load a pre-configured client template (Default, Fruit Retail). Editing any constraint below automatically switches the profile to Custom.",
         )
 
     st.markdown("---")
@@ -722,36 +910,36 @@ with tab_config:
         st.markdown("#### Freight Revenue (Primary vs. Secondary)")
         r1, r2 = st.columns(2)
         with r1:
-            st.number_input("Primary Margin (€/box)", min_value=0.10, max_value=500.0, step=0.50, key="rule_primary_margin_per_box")
-            st.number_input("Secondary Margin (€/box)", min_value=0.05, max_value=500.0, step=0.25, key="rule_secondary_margin_per_box")
+            st.number_input("Primary Margin (€/box)", min_value=0.10, max_value=500.0, step=0.50, key="rule_primary_margin_per_box", on_change=_on_rule_edit)
+            st.number_input("Secondary Margin (€/box)", min_value=0.05, max_value=500.0, step=0.25, key="rule_secondary_margin_per_box", on_change=_on_rule_edit)
         with r2:
-            st.number_input("Primary Base Fee (€)", min_value=0.0, max_value=10000.0, step=50.0, key="rule_primary_base_fee")
-            st.number_input("Secondary Base Fee (€)", min_value=0.0, max_value=10000.0, step=25.0, key="rule_secondary_base_fee")
+            st.number_input("Primary Base Fee (€)", min_value=0.0, max_value=10000.0, step=50.0, key="rule_primary_base_fee", on_change=_on_rule_edit)
+            st.number_input("Secondary Base Fee (€)", min_value=0.0, max_value=10000.0, step=25.0, key="rule_secondary_base_fee", on_change=_on_rule_edit)
 
         st.markdown("#### Buyer Quality Thresholds (%)")
         q1, q2 = st.columns(2)
         with q1:
-            st.number_input("Primary Min Quality (%)", min_value=30.0, max_value=95.0, step=1.0, key="rule_primary_min_quality")
+            st.number_input("Primary Min Quality (%)", min_value=30.0, max_value=95.0, step=1.0, key="rule_primary_min_quality", on_change=_on_rule_edit)
         with q2:
-            st.number_input("Secondary Min Quality (%)", min_value=5.0, max_value=70.0, step=1.0, key="rule_secondary_min_quality")
+            st.number_input("Secondary Min Quality (%)", min_value=5.0, max_value=70.0, step=1.0, key="rule_secondary_min_quality", on_change=_on_rule_edit)
 
     with cfg_right:
         st.markdown("#### Penalties (€/box & Base €)")
         p1, p2 = st.columns(2)
         with p1:
-            st.number_input("Rejection Penalty (€/box)", min_value=0.0, max_value=500.0, step=0.25, key="rule_rejection_penalty_per_box")
-            st.number_input("SLA Late Penalty (€/box/day)", min_value=0.0, max_value=100.0, step=0.05, key="rule_sla_late_penalty_per_box")
+            st.number_input("Rejection Penalty (€/box)", min_value=0.0, max_value=500.0, step=0.25, key="rule_rejection_penalty_per_box", on_change=_on_rule_edit)
+            st.number_input("SLA Late Penalty (€/box/day)", min_value=0.0, max_value=100.0, step=0.05, key="rule_sla_late_penalty_per_box", on_change=_on_rule_edit)
         with p2:
-            st.number_input("Rejection Base Penalty (€)", min_value=0.0, max_value=20000.0, step=50.0, key="rule_rejection_base_penalty")
-            st.number_input("SLA Late Base Penalty (€/day)", min_value=0.0, max_value=5000.0, step=10.0, key="rule_sla_late_base_penalty")
+            st.number_input("Rejection Base Penalty (€)", min_value=0.0, max_value=20000.0, step=50.0, key="rule_rejection_base_penalty", on_change=_on_rule_edit)
+            st.number_input("SLA Late Base Penalty (€/day)", min_value=0.0, max_value=5000.0, step=10.0, key="rule_sla_late_base_penalty", on_change=_on_rule_edit)
 
         st.markdown("#### Action Operating Costs (€/box & Base €)")
         c1, c2 = st.columns(2)
         with c1:
-            st.number_input("WAIT Daily Cost (€/box/day)", min_value=0.0, max_value=50.0, step=0.01, key="rule_wait_daily_cost_per_box")
-            st.number_input("DEVIATE Reroute Fee (€/box)", min_value=0.0, max_value=50.0, step=0.01, key="rule_deviate_fee_per_box")
-            st.number_input("DESTROY Scrap Fee (€/box)", min_value=0.0, max_value=50.0, step=0.05, key="rule_destroy_fee_per_box")
+            st.number_input("WAIT Daily Cost (€/box/day)", min_value=0.0, max_value=50.0, step=0.01, key="rule_wait_daily_cost_per_box", on_change=_on_rule_edit)
+            st.number_input("DEVIATE Reroute Fee (€/box)", min_value=0.0, max_value=50.0, step=0.01, key="rule_deviate_fee_per_box", on_change=_on_rule_edit)
+            st.number_input("DESTROY Scrap Fee (€/box)", min_value=0.0, max_value=50.0, step=0.05, key="rule_destroy_fee_per_box", on_change=_on_rule_edit)
         with c2:
-            st.number_input("WAIT Base Cost (€/day)", min_value=0.0, max_value=2000.0, step=5.0, key="rule_wait_daily_base_cost")
-            st.number_input("DEVIATE Base Fee (€)", min_value=0.0, max_value=5000.0, step=20.0, key="rule_deviate_base_fee")
-            st.number_input("DESTROY Base Fee (€)", min_value=0.0, max_value=5000.0, step=20.0, key="rule_destroy_base_fee")
+            st.number_input("WAIT Base Cost (€/day)", min_value=0.0, max_value=2000.0, step=5.0, key="rule_wait_daily_base_cost", on_change=_on_rule_edit)
+            st.number_input("DEVIATE Base Fee (€)", min_value=0.0, max_value=5000.0, step=20.0, key="rule_deviate_base_fee", on_change=_on_rule_edit)
+            st.number_input("DESTROY Base Fee (€)", min_value=0.0, max_value=5000.0, step=20.0, key="rule_destroy_base_fee", on_change=_on_rule_edit)

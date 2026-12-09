@@ -1,10 +1,11 @@
 """
-Critical Agent: Static 4-Scenario Fleet Map Demo.
+Supply Chain Advisor AI Agent: Static 4-Scenario Fleet Map Demo.
 Hover-first full-viewport map dashboard demonstrating WAIT, DEVIATE, DESTROY, and HITL
 with SAC+CQL actor probabilities and custom Truck / Store / Industry Site markers.
 """
 
 import base64
+import html
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import unicodedata
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+import pandas as pd
 import pydeck as pdk
 import streamlit as st
 import torch
@@ -29,6 +31,7 @@ from domain import (
     ClientBusinessRules,
     classify_episode_outcome,
     compute_decay_rate,
+    compute_decision_cost_breakdown,
     compute_episode_economics,
     compute_reward,
     compute_secondary_freight_value,
@@ -40,7 +43,7 @@ from train_online.train_online_class import OnlineRLAgent
 # PAGE CONFIG & MINIMAL STYLING
 # ==============================================================================
 st.set_page_config(
-    page_title="Critical Agent — Fleet Map",
+    page_title="Supply Chain Advisor AI Agent — Fleet Map",
     page_icon="🚚",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -82,6 +85,87 @@ button[kind="primary"] {
     border-radius: 8px !important;
 }
 button[kind="primary"]:hover { background-color: #c2410c !important; border-color: #c2410c !important; }
+.cost-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+    margin: 8px 0 4px 0;
+}
+.cost-card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-left: 4px solid #cbd5e1;
+    border-radius: 10px;
+    padding: 10px 13px;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+.cost-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+.cost-badge-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.cost-act-pill {
+    font-family: 'Outfit', sans-serif;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 9px;
+    border-radius: 999px;
+}
+.pill-wait { background: #dcfce7; color: #166534 !important; }
+.pill-deviate { background: #dbeafe; color: #1d4ed8 !important; }
+.pill-destroy { background: #fee2e2; color: #b91c1c !important; }
+.cost-tag {
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    text-transform: uppercase;
+}
+.tag-best { background: #ecfdf5; border: 1px solid #a7f3d0; color: #047857 !important; }
+.cost-net {
+    font-family: 'Outfit', sans-serif;
+    font-size: 1.05rem;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.cost-net-pos { color: #15803d !important; }
+.cost-net-neg { color: #dc2626 !important; }
+.cost-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin-bottom: 0;
+}
+.cost-metric-label {
+    font-size: 0.65rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #64748b !important;
+}
+.cost-metric-val {
+    font-size: 0.85rem;
+    font-weight: 700;
+    margin-top: 2px;
+}
+.val-direct { color: #334155 !important; }
+.val-penalty { color: #dc2626 !important; }
+.val-rev { color: #15803d !important; }
+.val-muted { color: #94a3b8 !important; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -146,8 +230,8 @@ FLEET_ROUTES: List[Dict[str, Any]] = [
         "script": [
             {"day": 0, "distance_remaining_km": 2120.0, "temperature": 1.8, "humidity": 88.5, "actual_quality": 97.5, "event_status": None, "event_detail": None},
             {"day": 1, "distance_remaining_km": 1680.0, "temperature": 1.9, "humidity": 88.0, "actual_quality": 96.0, "event_status": None, "event_detail": None},
-            {"day": 2, "distance_remaining_km": 1240.0, "temperature": 12.5, "humidity": 74.0, "actual_quality": 84.0, "event_status": "⚠️ Cooling Fault", "event_detail": "Thermal surge 12.5°C, 74% RH — AI recommends DEVIATE to Lyon"},
-            {"day": 3, "distance_remaining_km": 800.0, "temperature": 14.0, "humidity": 70.0, "actual_quality": 70.0, "event_status": "⚠️ Cooling Fault", "event_detail": "Continued thermal loss 14.0°C, Q 70% — DEVIATE to Lyon"},
+            {"day": 2, "distance_remaining_km": 1240.0, "temperature": 16.0, "humidity": 72.0, "actual_quality": 74.0, "event_status": "⚠️ Cooling Fault", "event_detail": "Thermal surge 16.0°C, 72% RH — AI recommends DEVIATE to Lyon"},
+            {"day": 3, "distance_remaining_km": 800.0, "temperature": 16.5, "humidity": 70.0, "actual_quality": 58.0, "event_status": "⚠️ Cooling Fault", "event_detail": "Continued thermal loss 16.5°C, Q 58% — DEVIATE to Lyon"},
         ],
     },
     {
@@ -188,9 +272,9 @@ FLEET_ROUTES: List[Dict[str, Any]] = [
         "destination": "Warsaw",
         "secondary": "Frankfurt",
         "secondary_coord": [8.6821, 50.1109],
-        "distance_km": 2480.0,
-        "sla_days": 11,
-        "velocity_kmh": 30.0,
+        "distance_km": 2400.0,
+        "sla_days": 6,
+        "velocity_kmh": 50.0,
         "qty_boxes": 700,
         "waypoints": [
             [-8.4265, 41.5454],
@@ -202,10 +286,10 @@ FLEET_ROUTES: List[Dict[str, Any]] = [
             [21.0122, 52.2297],
         ],
         "script": [
-            {"day": 0, "distance_remaining_km": 2480.0, "temperature": 1.8, "humidity": 88.5, "actual_quality": 97.5, "event_status": None, "event_detail": None},
-            {"day": 1, "distance_remaining_km": 2240.0, "temperature": 1.8, "humidity": 88.5, "actual_quality": 96.0, "event_status": None, "event_detail": None},
-            {"day": 2, "distance_remaining_km": 2000.0, "temperature": 4.4, "humidity": 82.0, "actual_quality": 92.0, "event_status": "🧑‍✈️ HITL Escalation", "event_detail": "Borderline drift 4.4°C (WAIT ~50% vs DEVIATE ~50%) — Supervisor decision required"},
-            {"day": 3, "distance_remaining_km": 1760.0, "temperature": 4.5, "humidity": 81.0, "actual_quality": 89.0, "event_status": "🧑‍✈️ HITL Escalation", "event_detail": "Thermal drift persists 4.5°C — Supervisor decision required"},
+            {"day": 0, "distance_remaining_km": 2400.0, "temperature": 1.8, "humidity": 88.5, "actual_quality": 97.5, "event_status": None, "event_detail": None},
+            {"day": 1, "distance_remaining_km": 2000.0, "temperature": 1.8, "humidity": 88.5, "actual_quality": 96.0, "event_status": None, "event_detail": None},
+            {"day": 2, "distance_remaining_km": 1950.0, "temperature": 5.4, "humidity": 82.0, "actual_quality": 91.0, "event_status": "🧑‍✈️ HITL Escalation", "event_detail": "Border delay & drift 5.4°C (WAIT ~71% vs DEVIATE ~29%) — Supervisor decision required"},
+            {"day": 3, "distance_remaining_km": 1750.0, "temperature": 4.8, "humidity": 82.0, "actual_quality": 88.0, "event_status": "🧑‍✈️ HITL Escalation", "event_detail": "Thermal drift persists 4.8°C (WAIT ~61% vs DEVIATE ~39%) — Supervisor decision required"},
         ],
     },
 ]
@@ -291,7 +375,7 @@ def fetch_osrm_route(
     """Fetches real driving road geometry from OSRM (OpenStreetMap). Falls back gracefully if offline."""
     url = f"{OSRM_BASE_URL}/{start[0]:.5f},{start[1]:.5f};{end[0]:.5f},{end[1]:.5f}?overview=simplified&geometries=geojson"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "CriticalAgentDemo/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "SupplyChainAdvisorAIAgentDemo/1.0"})
         with urllib.request.urlopen(req, timeout=4.0) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         routes = payload.get("routes")
@@ -360,7 +444,7 @@ def interpolate_route(
     return waypoints[-1], waypoints
 
 
-@st.cache_resource(show_spinner="Loading SAC+CQL Agent...")
+@st.cache_resource(show_spinner="Loading Supply Chain Advisor AI Agent...")
 def load_agent() -> OnlineRLAgent:
     online_actor = f"online_{BEST_ACTOR_FILENAME}"
     online_critic = f"online_{BEST_CRITIC_FILENAME}"
@@ -372,11 +456,11 @@ def load_agent() -> OnlineRLAgent:
         actor_filename=actor_file,
         critic_filename=critic_file,
         buffer_filename=buffer_file,
-        cql_alpha=0.10,
-        learning_rate_actor=3e-5,
-        learning_rate_critic=1e-4,
+        cql_alpha=0.0,
+        learning_rate_actor=1e-4,
+        learning_rate_critic=3e-4,
         learning_rate_alpha=1e-4,
-        target_entropy_ratio=0.25,
+        target_entropy_ratio=0.15,
     )
 
 
@@ -471,6 +555,18 @@ def _init_route_entry(route: Dict[str, Any], rules: ClientBusinessRules) -> Dict
         "diversion_from": None,
         "diversion_driven_path": None,
         "cum_eur": 0.0,
+        "journey_log": [{
+            "Day": 0,
+            "Truck": route["id"],
+            "Source": "Dispatch",
+            "Action": "START",
+            "Distance Left": f"{day0['distance_remaining_km']:,.0f} km",
+            "Temp": f"{day0['temperature']:.1f} °C",
+            "Quality": f"{day0['actual_quality']:.1f}%",
+            "Step Impact": "+0.00 €",
+            "Cum. Profit": "+0.00 €",
+            "Event": f"Departed {route['origin']} → {route['destination']}",
+        }],
     }
 
 
@@ -519,6 +615,31 @@ def advance_diversion_step(truck_id: str) -> None:
             "DEVIATE",
             f"Arrived at {route['secondary']} industry site ({t['cum_eur']:+,.0f} €)",
         )
+        t["journey_log"].append({
+            "Day": day_num,
+            "Truck": truck_id,
+            "Source": "Diversion",
+            "Action": "ARRIVED",
+            "Distance Left": "0 km (Settled)",
+            "Temp": f"{float(t['state']['temperature']):.1f} °C",
+            "Quality": f"{float(t['state']['actual_quality']):.1f}%",
+            "Step Impact": "+0.00 €",
+            "Cum. Profit": f"{t['cum_eur']:+,.2f} €",
+            "Event": f"Arrived at {route['secondary']} industry site",
+        })
+    else:
+        t["journey_log"].append({
+            "Day": int(t["state"]["days_in_transit"]),
+            "Truck": truck_id,
+            "Source": "Diversion",
+            "Action": f"DIVERTING ({next_step}/{total_steps})",
+            "Distance Left": f"{new_dist:,.0f} km",
+            "Temp": f"{float(t['state']['temperature']):.1f} °C",
+            "Quality": f"{float(t['state']['actual_quality']):.1f}%",
+            "Step Impact": "+0.00 €",
+            "Cum. Profit": f"{t['cum_eur']:+,.2f} €",
+            "Event": f"En route to {route['secondary']} industry site",
+        })
 
 
 def step_single_truck(truck_id: str, action_idx: int, source: str = "Supervisor") -> None:
@@ -638,18 +759,37 @@ def step_single_truck(truck_id: str, action_idx: int, source: str = "Supervisor"
         t["diversion_initial_dist_km"] = float(state_after["distance_remaining_km"])
         t["done"] = False
         st.session_state["fleet_playing"] = True
-        _log_event(next_day, truck_id, "🏭 Diverting", act_name, f"Rerouting to {route['secondary']} industry site ({raw_reward:+,.0f} €)")
+        step_event = f"Rerouting to {route['secondary']} industry site"
+        _log_event(next_day, truck_id, "🏭 Diverting", act_name, f"{step_event} ({raw_reward:+,.0f} €)")
     elif action_idx == 2:
         t["done"] = True
         t["outcome"] = classify_episode_outcome(state_after, env.history)
+        step_event = "Cargo scrapped at waste facility"
         _log_event(next_day, truck_id, "🛑 Scrapped", act_name, f"Cargo discarded ({raw_reward:+,.0f} €)")
     elif mdp_done:
         t["done"] = True
         t["outcome"] = classify_episode_outcome(state_after, env.history)
         icon = "🏪 Delivered" if t["outcome"] == "DELIVERED" else "🚨 Spoiled"
+        step_event = f"Arrived {route['destination']} store ({t['outcome']})"
         _log_event(next_day, truck_id, icon, act_name, f"Arrived {route['destination']} store ({raw_reward:+,.0f} €)")
     elif script_entry and script_entry.get("event_status"):
-        _log_event(next_day, truck_id, str(script_entry["event_status"]), act_name, str(script_entry["event_detail"]))
+        step_event = str(script_entry["event_detail"])
+        _log_event(next_day, truck_id, str(script_entry["event_status"]), act_name, step_event)
+    else:
+        step_event = "Normal Transit"
+
+    t["journey_log"].append({
+        "Day": next_day,
+        "Truck": truck_id,
+        "Source": source,
+        "Action": act_name,
+        "Distance Left": f"{float(state_after['distance_remaining_km']):,.0f} km",
+        "Temp": f"{float(state_after['temperature']):.1f} °C",
+        "Quality": f"{float(state_after['actual_quality']):.1f}%",
+        "Step Impact": f"{raw_reward:+,.2f} €",
+        "Cum. Profit": f"{t['cum_eur']:+,.2f} €",
+        "Event": step_event,
+    })
 
 
 def reset_selected_route() -> None:
@@ -1180,7 +1320,7 @@ deck = pdk.Deck(
         },
     },
 )
-st.pydeck_chart(deck, width="stretch", height=590, key=f"fleet_map_{selected_id}", alt=f"Interactive fleet map for {sel_route['episode_label']}")
+st.pydeck_chart(deck, width="stretch", height=530, key=f"fleet_map_{selected_id}", alt=f"Interactive fleet map for {sel_route['episode_label']}")
 
 # SLIM BOTTOM LEGEND & DECISION ACTION BAR
 leg_col, act1, act2, act3 = st.columns([2.2, 1.0, 1.0, 1.0], vertical_alignment="center")
@@ -1214,6 +1354,10 @@ p_dev = sel_pred["probabilities"]["DEVIATE"] * 100.0
 p_des = sel_pred["probabilities"]["DESTROY"] * 100.0
 actions_disabled = sel_done or is_diverting
 
+def _fmt_penalty(val: float) -> str:
+    return "0 €" if val <= 0 else f"-{val:,.0f} €"
+
+
 with act1:
     st.button(
         f"✅ WAIT ({p_wait:.0f}%)",
@@ -1242,6 +1386,47 @@ with act3:
         disabled=actions_disabled,
         width="stretch",
     )
+
+if is_hitl:
+    sel_costs = compute_decision_cost_breakdown(
+        sel_s,
+        rules=active_rules,
+        expected_eur=sel_pred.get("expected_eur"),
+        probabilities=sel_pred.get("probabilities"),
+    )
+    st.markdown("#### Supervisor Decision Cost Summary")
+    hitl_cards: List[str] = ['<div class="cost-grid-3">']
+    for row in sel_costs:
+        act_key = row["action_name"].lower()
+        is_best = row["opportunity_cost_eur"] == 0
+        card_cls = "cost-card"
+        pill_cls = f"cost-act-pill pill-{act_key}"
+        net_cls = "cost-net cost-net-pos" if row["projected_net_eur"] >= 0 else "cost-net cost-net-neg"
+        delta_tag = '<div class="cost-tag tag-best">Best Margin</div>' if is_best else ""
+        pen_val = _fmt_penalty(row["penalty_cost_eur"])
+        pen_cls = "cost-metric-val val-penalty" if row["penalty_cost_eur"] > 0 else "cost-metric-val val-muted"
+        rev_val = f"+{row['expected_revenue_eur']:,.0f} €" if row["expected_revenue_eur"] > 0 else "0 €"
+        rev_cls = "cost-metric-val val-rev" if row["expected_revenue_eur"] > 0 else "cost-metric-val val-muted"
+
+        hitl_cards.append(
+            f'<div class="{card_cls}">'
+            f'<div class="cost-card-header">'
+            f'<div class="cost-badge-row"><div class="{pill_cls}">{html.escape(row["action_name"])}</div>{delta_tag}</div>'
+            f'<div class="{net_cls}">{row["projected_net_eur"]:+,.0f} €</div>'
+            f'</div>'
+            f'<div class="cost-metrics-grid">'
+            f'<div><div class="cost-metric-label">Direct Cost</div><div class="cost-metric-val val-direct">-{row["direct_cost_eur"]:,.0f} €</div></div>'
+            f'<div><div class="cost-metric-label">Penalty / Risk</div><div class="{pen_cls}">{pen_val}</div></div>'
+            f'<div><div class="cost-metric-label">Est. Revenue</div><div class="{rev_cls}">{rev_val}</div></div>'
+            f'</div>'
+            f'</div>'
+        )
+    hitl_cards.append("</div>")
+    st.markdown("".join(hitl_cards), unsafe_allow_html=True)
+
+st.markdown("---")
+st.markdown(f"#### 📋 Journey Log — {selected_id} ({sel_route['label']})")
+st.dataframe(pd.DataFrame(sel_t["journey_log"]), width="stretch", hide_index=True)
 
 
 # ==============================================================================

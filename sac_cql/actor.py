@@ -20,18 +20,15 @@ class ActorOutput(NamedTuple):
 class DiscreteActor(nn.Module):
     """Policy network outputting a categorical distribution over discrete actions."""
 
-    def __init__(self, state_dim: int = 22, num_actions: int = 3, min_log_prob: float = -20.0):
+    def __init__(self, state_dim: int = 26, num_actions: int = 3, min_log_prob: float = -20.0):
         super().__init__()
         self.num_actions = num_actions
         self.min_log_prob = min_log_prob
         self.net = nn.Sequential(
-            nn.Linear(state_dim, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, 256), nn.ReLU(),
-            nn.Linear(256, num_actions),
+            nn.Linear(state_dim, 192), nn.LayerNorm(192), nn.SiLU(),
+            nn.Linear(192, 192), nn.LayerNorm(192), nn.SiLU(),
+            nn.Linear(192, 192), nn.LayerNorm(192), nn.SiLU(),
+            nn.Linear(192, num_actions),
         )
 
     def forward(self, states: torch.Tensor) -> ActorOutput:

@@ -1,7 +1,7 @@
 """
-Generates data/dataset_1500_deliveries_batch.csv by rolling out a noisy expert
+Generates data/dataset_deliveries_batch.csv by rolling out a noisy expert
 behavioral policy across stratified order profiles and domain-randomized
-client business rules inside DeliveryEnvironment.
+client business constraints inside DeliveryEnvironment.
 """
 
 import os
@@ -32,24 +32,26 @@ def _sample_uniform(rng: np.random.Generator, low: float, high: float) -> float:
 
 def _sample_order_profile(
     order_idx: int,
+    n_orders: int,
     rng: np.random.Generator,
     boxes: int,
     freight_val: float,
     rules: ClientBusinessRules,
 ) -> Dict[str, Any]:
-    """Samples initial delivery parameters across nominal and corner-case strata."""
+    """Samples initial delivery parameters across nominal, borderline, and corner-case strata."""
     temp = _sample_uniform(rng, NOMINAL_TEMP_MIN, NOMINAL_TEMP_MAX)
     humidity = _sample_uniform(rng, NOMINAL_HUMIDITY_MIN, NOMINAL_HUMIDITY_MAX)
     days_in_transit = 0
+    frac = order_idx / max(1, n_orders)
 
-    if order_idx <= 870:
+    if frac <= 0.50:
         dist_total = _sample_uniform(rng, 850.0, 2200.0)
         dist_remaining = dist_total
         transport_v = float(rng.choice([40.0, 50.0, 65.0, 75.0]))
         daily_cap = max(100.0, transport_v * 8.0)
         deadline_sla = int(np.clip(int(np.ceil(dist_total / daily_cap)) + rng.integers(1, 4), 3, 12))
         quality = _sample_uniform(rng, 94.0, 99.5)
-    elif order_idx <= 1020:
+    elif frac <= 0.62:
         dist_total = _sample_uniform(rng, 450.0, 1800.0)
         dist_remaining = dist_total
         transport_v = float(rng.choice(VELOCITY_POOL))
@@ -72,7 +74,7 @@ def _sample_order_profile(
             temp = _sample_uniform(rng, 12.0, 22.0)
             humidity = _sample_uniform(rng, 95.0, 100.0)
             quality = _sample_uniform(rng, 60.0, 85.0)
-    elif order_idx <= 1170:
+    elif frac <= 0.72:
         dist_total = _sample_uniform(rng, 500.0, 1600.0)
         dist_remaining = dist_total
         transport_v = float(rng.choice([40.0, 50.0, 65.0]))
@@ -81,8 +83,19 @@ def _sample_order_profile(
         days_in_transit = int(rng.integers(1, 5))
         temp = _sample_uniform(rng, 22.0, 38.0)
         humidity = _sample_uniform(rng, 70.0, 95.0)
-        quality = round(float(rng.choice([0.0, rng.uniform(0.0, max(22.0, rules.secondary_min_quality + 5.0))])), 1)
-    elif order_idx <= 1270:
+        quality = round(float(rng.choice([0.0, rng.uniform(0.0, max(22.0, rules.secondary_min_quality + 8.0))])), 1)
+    elif frac <= 0.82:
+        # Borderline quality around primary and secondary buyer thresholds
+        dist_total = _sample_uniform(rng, 300.0, 1800.0)
+        dist_remaining = dist_total
+        transport_v = float(rng.choice(VELOCITY_POOL))
+        daily_cap = max(100.0, transport_v * 8.0)
+        deadline_sla = int(np.clip(round(dist_total / daily_cap) + rng.integers(0, 3), 2, 12))
+        anchor = float(rng.choice([rules.primary_min_quality, rules.secondary_min_quality]))
+        quality = round(float(np.clip(anchor + rng.uniform(-12.0, 12.0), 0.0, 99.0)), 1)
+        if rng.random() < 0.40:
+            temp = _sample_uniform(rng, 3.8, 14.0)
+    elif frac <= 0.89:
         dist_total = _sample_uniform(rng, 800.0, 1600.0)
         dist_remaining = round(float(rng.choice([0.0, rng.uniform(5.0, 80.0)])), 1)
         transport_v = float(rng.choice(VELOCITY_POOL))
@@ -90,7 +103,7 @@ def _sample_order_profile(
         deadline_sla = int(rng.integers(4, 9))
         days_in_transit = int(np.clip(round(dist_total / daily_cap), 2, deadline_sla + 1))
         quality = _sample_uniform(rng, 75.0, 98.0) if rng.random() < 0.60 else _sample_uniform(rng, 10.0, 68.0)
-    elif order_idx <= 1380:
+    elif frac <= 0.95:
         dist_total = _sample_uniform(rng, 900.0, 2200.0)
         dist_remaining = dist_total
         transport_v = float(rng.choice(VELOCITY_POOL))
@@ -129,18 +142,15 @@ def _sample_order_profile(
 def _select_behavior_action(
     state: Dict[str, Any], rng: np.random.Generator, rules: ClientBusinessRules
 ) -> int:
-    """Noisy expert behavioral policy for offline batch transition generation."""
-    best_action = select_heuristic_action(state, rules=rules)
-    if best_action == 2:
-        return 2 if rng.random() < 0.94 else (1 if rng.random() < 0.5 else 0)
-    if best_action == 1:
-        return 1 if rng.random() < 0.90 else (0 if rng.random() < 0.7 else 2)
-    return 0 if rng.random() < 0.92 else (1 if rng.random() < 0.80 else 2)
+    """Noisy expert behavioral policy with 25% uniform counterfactual exploration."""
+    if rng.random() < 0.25:
+        return int(rng.integers(0, 3))
+    return select_heuristic_action(state, rules=rules)
 
 
 def generate_dataset(
-    output_path: str = "data/dataset_1500_deliveries_batch.csv",
-    n_orders: int = 1500,
+    output_path: str = "data/dataset_deliveries_batch.csv",
+    n_orders: int = 12000,
     seed: int = 42,
 ) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
@@ -151,7 +161,7 @@ def generate_dataset(
         rules = sample_random_client_rules(rng)
         boxes = int(rng.choice([150, 300, 500, 600, 800, 1000, 1200]))
         profile = _sample_order_profile(
-            order_idx, rng, boxes, compute_freight_value(boxes, rules), rules
+            order_idx, n_orders, rng, boxes, compute_freight_value(boxes, rules), rules
         )
         _, state = env.reset(order_dict=profile, client_rules=rules)
 
@@ -188,6 +198,10 @@ def generate_dataset(
                 "wait_daily_cost_ratio": state["wait_daily_cost_ratio"],
                 "deviate_fee_ratio": state["deviate_fee_ratio"],
                 "sla_daily_penalty_ratio": state["sla_daily_penalty_ratio"],
+                "primary_quality_margin": state["primary_quality_margin"],
+                "secondary_quality_margin": state["secondary_quality_margin"],
+                "projected_wait_ratio": state["projected_wait_ratio"],
+                "projected_deviate_ratio": state["projected_deviate_ratio"],
                 "is_last_step": is_done,
                 "action": ACTION_NAMES[action],
                 "action_idx": action,

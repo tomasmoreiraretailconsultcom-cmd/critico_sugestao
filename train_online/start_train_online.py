@@ -29,19 +29,23 @@ from train_online.train_online_class import OnlineRLAgent
 from training_plots_utils import ONLINE_HISTORY_FILE, plot_online_metrics, save_history
 
 # Configuration & Hyperparameters (Phase 2)
-EPISODES = 5_000
+EPISODES = 10_000
 BATCH_SIZE = 256
 TRAIN_STEPS_PER_STEP = 1
-LEARNING_RATE_ACTOR = 3e-5
-LEARNING_RATE_CRITIC = 1e-4
+LEARNING_RATE_ACTOR = 1e-4
+LEARNING_RATE_CRITIC = 3e-4
 LEARNING_RATE_ALPHA = 1e-4
-CQL_ALPHA = 0.10
-TARGET_ENTROPY_RATIO = 0.25
+CQL_ALPHA = 0.0
+TARGET_ENTROPY_RATIO = 0.15
+EPS_START = 0.15
+EPS_END = 0.02
+EPS_DECAY_EPISODES = 6_000
 
 ONLINE_PREFIX = "online_"
-SAVE_FREQ = 50
+SAVE_FREQ = 250
+LOG_FREQ = 100
 SEED = 42
-VAL_EPISODES = 250
+VAL_EPISODES = 300
 VAL_BASE_SEED = 5_000
 
 
@@ -102,9 +106,13 @@ def train_online() -> None:
         _, state_info = env.reset()
         ep_reward, ep_steps = 0.0, 0
         ep_c_losses, ep_a_losses = [], []
+        eps = max(EPS_END, EPS_START - (EPS_START - EPS_END) * (ep - 1) / max(1, EPS_DECAY_EPISODES))
 
         while not env.is_done:
-            action = agent.act(state_info, evaluate=False)
+            if env.rng.random() < eps:
+                action = int(env.rng.integers(0, 3))
+            else:
+                action = agent.act(state_info, evaluate=False)
             _, reward, done, next_info = env.step(action)
             next_state = next_info["state_dict"]
 
@@ -125,12 +133,13 @@ def train_online() -> None:
         c_loss = float(np.mean(ep_c_losses)) if ep_c_losses else 0.0
         a_loss = float(np.mean(ep_a_losses)) if ep_a_losses else 0.0
 
-        print(
-            f"Ep [{ep:03d}/{EPISODES:03d}] Steps: {ep_steps:02d} "
-            f"| Reward: {ep_reward:+6.2f} | Outcome: {outcome:<10} "
-            f"| Final Qual: {qual_final:5.1f}% | CriticLoss: {c_loss:.4f} "
-            f"| ActorLoss: {a_loss:.4f} | Buffer: {len(agent.buffer)}"
-        )
+        if ep % LOG_FREQ == 0 or ep == 1 or ep == EPISODES:
+            print(
+                f"Ep [{ep:05d}/{EPISODES:05d}] Steps: {ep_steps:02d} | Eps: {eps:.3f} "
+                f"| Reward: {ep_reward:+6.2f} | Outcome: {outcome:<10} "
+                f"| Final Qual: {qual_final:5.1f}% | CriticLoss: {c_loss:.4f} "
+                f"| ActorLoss: {a_loss:.4f} | Buffer: {len(agent.buffer)}"
+            )
 
         for k, v in zip(keys, (ep, float(ep_reward), ep_steps, outcome, qual_final, c_loss, a_loss)):
             online_history[k].append(v)

@@ -35,7 +35,7 @@ class EntropyTuner(nn.Module):
     @property
     def alpha(self) -> torch.Tensor:
         """Current alpha = exp(log_alpha)."""
-        return self.log_alpha.exp().clamp(min=0.01, max=0.1)
+        return self.log_alpha.exp().clamp(min=0.005, max=0.05)
 
     def loss(self, entropy: torch.Tensor) -> torch.Tensor:
         """Dual loss w.r.t log_alpha driving entropy towards target."""

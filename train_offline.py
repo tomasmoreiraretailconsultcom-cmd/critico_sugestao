@@ -31,26 +31,31 @@ from sac_cql.critic import TwinCritic
 from sac_cql.entropy import EntropyTuner
 from sac_cql.losses import DiscreteSACCQLLoss
 from sac_cql.target import TargetNetwork
+from train_online.environment import DeliveryEnvironment
 from training_plots_utils import OFFLINE_HISTORY_FILE, plot_offline_metrics, save_history
 
 # Configuration & Hyperparameters (Phase 1)
-DATASET_PATH = r"data/dataset_1500_deliveries_batch.csv"
-EPOCHS = 45
-CRITIC_WARMUP_EPOCHS = 10
-BATCH_SIZE = 64
-CLASS_WEIGHT_POWER = 0.40
-LEARNING_RATE_ACTOR = 1.5e-4
-LEARNING_RATE_CRITIC = 3e-4
+DATASET_PATH = r"data/dataset_deliveries_batch.csv"
+EPOCHS = 40
+CRITIC_WARMUP_EPOCHS = 8
+BATCH_SIZE = 256
+CLASS_WEIGHT_POWER = 0.15
+LEARNING_RATE_ACTOR = 3e-4
+LEARNING_RATE_CRITIC = 4e-4
 LEARNING_RATE_ALPHA = 3e-4
+WEIGHT_DECAY = 1e-4
 
-CQL_ALPHA = 0.15
+CQL_ALPHA = 0.015
 USE_LAGRANGE = False
-INITIAL_ALPHA = 0.08
-TARGET_ENTROPY_RATIO = 0.40
+INITIAL_ALPHA = 0.04
+TARGET_ENTROPY_RATIO = 0.22
 TAU_OFFLINE = 0.01
 
 VAL_SPLIT = 0.1
-EVAL_FREQ = 5
+EVAL_FREQ = 4
+EARLY_STOP_PATIENCE = 8
+ENV_VAL_EPISODES = 200
+ENV_VAL_BASE_SEED = 5_000
 SEED = 42
 FORCE_CPU = False
 
@@ -157,6 +162,29 @@ def _update_networks(
     }
 
 
+@torch.no_grad()
+def _evaluate_env_return(
+    actor: DiscreteActor,
+    device: torch.device,
+    n_episodes: int = ENV_VAL_EPISODES,
+    base_seed: int = ENV_VAL_BASE_SEED,
+) -> float:
+    """Evaluates deterministic actor mean scaled return across randomized client constraints."""
+    val_env = DeliveryEnvironment(seed=base_seed, randomize_client=True)
+    returns: List[float] = []
+    for i in range(n_episodes):
+        _, s = val_env.reset(seed=base_seed + i)
+        ep_scaled = 0.0
+        while not val_env.is_done:
+            s_vec = torch.tensor(extract_state_vector(s), dtype=torch.float32, device=device).unsqueeze(0)
+            act, _ = actor.get_action(s_vec, deterministic=True)
+            _, scaled_r, _, info = val_env.step(int(act.item()))
+            ep_scaled += float(scaled_r)
+            s = info["state_dict"]
+        returns.append(ep_scaled)
+    return float(np.mean(returns))
+
+
 def train_offline() -> None:
     torch.manual_seed(SEED)
     np.random.seed(SEED)
@@ -184,13 +212,17 @@ def train_offline() -> None:
     cql = CQLRegularizer(cql_alpha=CQL_ALPHA, use_lagrange=USE_LAGRANGE).to(device)
     loss_fn = DiscreteSACCQLLoss(actor, critic, target_critic, entropy_tuner, cql=cql, gamma=GAMMA)
 
-    critic_opt = torch.optim.Adam(critic.parameters(), lr=LEARNING_RATE_CRITIC)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=LEARNING_RATE_ACTOR)
+    critic_opt = torch.optim.AdamW(critic.parameters(), lr=LEARNING_RATE_CRITIC, weight_decay=WEIGHT_DECAY)
+    actor_opt = torch.optim.AdamW(actor.parameters(), lr=LEARNING_RATE_ACTOR, weight_decay=WEIGHT_DECAY)
     alpha_opt = torch.optim.Adam([entropy_tuner.log_alpha], lr=LEARNING_RATE_ALPHA)
+    critic_sched = torch.optim.lr_scheduler.CosineAnnealingLR(critic_opt, T_max=EPOCHS, eta_min=2e-5)
+    actor_sched = torch.optim.lr_scheduler.CosineAnnealingLR(actor_opt, T_max=EPOCHS, eta_min=2e-5)
 
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     best_val_loss = float("inf")
-    best_macro_recall = -1.0
+    best_env_return = -float("inf")
+    no_improve_epochs = 0
+    saved_any = False
     keys = ("epoch", "critic_loss", "val_loss", "actor_loss", "cql_loss", "expected_q", "entropy", "alpha")
     offline_history: Dict[str, List[float]] = {k: [] for k in keys}
 
@@ -213,14 +245,17 @@ def train_offline() -> None:
             )
             for tensors in train_loader
         ]
+        critic_sched.step()
+        if update_actor:
+            actor_sched.step()
 
         actor.eval()
         critic.eval()
         with torch.no_grad():
-            mean_val_loss = float(np.mean([
-                loss_fn.compute_critic_loss(_to_batch(tensors, device))[0].item()
-                for tensors in val_loader
-            ]))
+            val_losses = [loss_fn.compute_critic_loss(_to_batch(tensors, device)) for tensors in val_loader]
+            mean_val_loss = float(np.mean([vl[0].item() for vl in val_losses]))
+            mean_val_cql = float(np.mean([vl[1].item() for vl in val_losses if vl[1] is not None]))
+            mean_val_bellman = mean_val_loss - mean_val_cql
             val_states, val_actions = val_ds.tensors[0].to(device), val_ds.tensors[1].to(device)
             val_preds = actor(val_states).probs.argmax(dim=-1)
             recalls = [
@@ -239,27 +274,45 @@ def train_offline() -> None:
         for k in keys:
             offline_history[k].append(epoch_record[k])
 
-        if update_actor and min(recalls) > 0.40 and (
-            macro_recall > best_macro_recall
-            or (np.isclose(macro_recall, best_macro_recall, atol=1e-3) and mean_val_loss < best_val_loss)
-        ):
-            best_macro_recall = macro_recall
-            best_val_loss = mean_val_loss
-            torch.save(actor.state_dict(), os.path.join(CHECKPOINT_DIR, BEST_ACTOR_FILENAME))
-            torch.save(critic.state_dict(), os.path.join(CHECKPOINT_DIR, BEST_CRITIC_FILENAME))
+        saved_tag = ""
+        if update_actor:
+            if mean_val_loss < best_val_loss - 1e-4:
+                best_val_loss = mean_val_loss
+                no_improve_epochs = 0
+                torch.save(actor.state_dict(), os.path.join(CHECKPOINT_DIR, BEST_ACTOR_FILENAME))
+                torch.save(critic.state_dict(), os.path.join(CHECKPOINT_DIR, BEST_CRITIC_FILENAME))
+                saved_any = True
+                saved_tag = " [SAVED:VAL]"
+            else:
+                no_improve_epochs += 1
 
-        if epoch % EVAL_FREQ == 0 or epoch == EPOCHS:
+        env_ret_str = ""
+        if update_actor and (epoch % EVAL_FREQ == 0 or epoch == EPOCHS):
+            env_ret = _evaluate_env_return(actor, device)
+            env_ret_str = f" | EnvRet: {env_ret:+.4f}"
+            if (not saved_any or env_ret >= best_env_return) and mean_val_loss <= best_val_loss * 1.05:
+                best_env_return = max(best_env_return, env_ret)
+                torch.save(actor.state_dict(), os.path.join(CHECKPOINT_DIR, BEST_ACTOR_FILENAME))
+                torch.save(critic.state_dict(), os.path.join(CHECKPOINT_DIR, BEST_CRITIC_FILENAME))
+                saved_any = True
+                saved_tag = " [SAVED:ENV]"
+
+        if epoch % EVAL_FREQ == 0 or epoch == EPOCHS or saved_tag or no_improve_epochs >= EARLY_STOP_PATIENCE:
             print(
                 f"Epoch [{epoch:03d}/{EPOCHS:03d}] "
                 f"CriticLoss: {epoch_record['critic_loss']:.4f} "
-                f"| ValLoss: {mean_val_loss:.4f} | MacroRec: {macro_recall * 100:.1f}% (Best: {best_macro_recall * 100:.1f}%) "
-                f"| ActorLoss: {epoch_record['actor_loss']:.4f} "
-                f"| CQL: {epoch_record['cql_loss']:.4f} "
+                f"| ValLoss: {mean_val_loss:.4f} (Bell: {mean_val_bellman:.4f}) "
+                f"| MacroRec: {macro_recall * 100:.1f}%{env_ret_str}{saved_tag} "
+                f"| Eq: {epoch_record['expected_q']:+.3f} "
                 f"| H: {epoch_record['entropy']:.3f} "
                 f"| Alpha: {epoch_record['alpha']:.4f}"
             )
 
-    buffer = ReplayBuffer(state_dim=STATE_DIM, capacity=100_000)
+        if update_actor and no_improve_epochs >= EARLY_STOP_PATIENCE:
+            print(f"[EarlyStopping] Stopped at epoch {epoch} (no val_loss improvement for {EARLY_STOP_PATIENCE} epochs).")
+            break
+
+    buffer = ReplayBuffer(state_dim=STATE_DIM, capacity=150_000)
     buffer.extend(*train_ds.tensors, is_online=False)
     buffer_save_path = os.path.join(CHECKPOINT_DIR, REPLAY_BUFFER_FILENAME)
     buffer.save(buffer_save_path)
@@ -267,7 +320,7 @@ def train_offline() -> None:
 
     print("=" * 70)
     print(f"Phase 1 Offline Training completed in {time.time() - start_time:.1f}s.")
-    print(f"Best Validation Loss: {best_val_loss:.4f} | Checkpoints: {CHECKPOINT_DIR}/")
+    print(f"Best Env Return: {best_env_return:+.4f} | Best Val Loss: {best_val_loss:.4f} | Checkpoints: {CHECKPOINT_DIR}/")
     print("=" * 70)
 
     save_history(offline_history, OFFLINE_HISTORY_FILE)
